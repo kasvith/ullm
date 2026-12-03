@@ -534,6 +534,18 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         nh / nkv,
         1.0 / (hd as f32).sqrt()
     );
+    // prefill attention (attnpre.wgsl): flash-attention tiles of BQ tokens; tmax / tsum combine a token's 8 threads.
+    // Last chunk of a 1500-token prompt, M1 Pro: 25 -> 15.5 ms (Qwen2.5-0.5B q4), 42 -> 21 ms (Llama-3.2-1B q4);
+    // 4096: 93 -> 50, 130 -> 77 ms. 32 tokens: slower (twice the workgroup memory)
+    let bq = 16;
+    assert!(hd <= 128 && hd % 8 == 0, "head_dim {hd}: prefill attention wants a multiple of 8, at most 128");
+    let tred = if r.sg >= 8 {
+        "enable subgroups;\nfn tmax(v: f32, t: u32) -> f32 { var a = v; for (var k = 1u; k < 8u; k <<= 1u) { a = max(a, subgroupShuffleXor(a, k)); } return a; }\n\
+         fn tsum(v: f32, t: u32) -> f32 { var a = v; for (var k = 1u; k < 8u; k <<= 1u) { a += subgroupShuffleXor(a, k); } return a; }"
+    } else {
+        "fn tmax(v: f32, t: u32) -> f32 { red[t] = v; workgroupBarrier(); var a = red[t & ~7u]; for (var k = 1u; k < 8u; k++) { a = max(a, red[(t & ~7u) + k]); } return a; }\n\
+         fn tsum(v: f32, t: u32) -> f32 { red[t] = v; workgroupBarrier(); var a = 0.0; for (var k = 0u; k < 8u; k++) { a += red[(t & ~7u) + k]; } return a; }"
+    };
     // decode attention: each head's positions in up to `splits` workgroups (attn.wgsl), then attnmerge
     let splits = (256 / nh).clamp(2, 32);
     let part = buf(nh * splits * (hd / 4 + 1) * 16);
@@ -619,10 +631,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
         r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
-        // 4 tokens per workgroup, sharing each K and V row loaded: attention in the last chunk of a 1500-token prompt
-        // 31 -> 25 ms (Qwen2.5-0.5B q4), 55 -> 34 ms (Llama-3.2-1B q4), M1 Pro; 2 or 8 tokens: slower than 4
-        let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{attn_head} const TQ = 4u;"));
-        r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], nh, c / 4);
+        let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{attn_head} const BQ = {bq}u;\n{tred}"));
+        r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], nh, c / bq);
         if !ln {
             r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
         }
