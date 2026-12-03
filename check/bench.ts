@@ -1,8 +1,9 @@
 // bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (the `webgpu` package, Chrome's
 // WebGPU engine) under Bun, with the models already in models/hf. Per model and precision: load time; prefill tok/s
 // of the ref's long prompt (~350 tokens) and of ~1500 tokens; decode tok/s after the ref's chat prompt and ~1500 tokens
-// deep (64 tokens each). Medians of 3. Prints a table and writes bench.json; --base <a saved bench.json> adds the
-// change against it. --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk.
+// deep (64 tokens each). Best of 3: the GPU is shared, and others only ever slow a run down. Prints a table and writes
+// bench.json; --base <a saved bench.json> adds the change against it. --profile: per-kernel GPU ms (host.ts's
+// profile()) of decode and of prefill's last chunk.
 //   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [quant: 0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { resolve } from "node:path";
@@ -49,7 +50,6 @@ if (!cargo.success) throw new Error(cargo.stderr.toString());
 const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/ullm.wasm`;
 
 const now = () => performance.now(),
-  med = (a: number[]) => a.toSorted((x, y) => x - y)[a.length >> 1]!,
   r1 = (x: number) => Math.round(x * 10) / 10;
 const results: Record<string, Record<string, any>> = {},
   rows: Record<string, string | number>[] = [];
@@ -82,7 +82,7 @@ for (const [model, quant] of runs) {
     const short = await decode();
     reps.push([await prefill(long), await prefill(deep), short, await decode()]);
   }
-  const [pre, preDeep, dec, decDeep] = reps[0]!.map((_, j) => med(reps.map((r) => r[j]!)));
+  const [pre, preDeep, dec, decDeep] = reps[0]!.map((_, j) => Math.max(...reps.map((r) => r[j]!)));
   const r: Record<string, any> = {
     "load s": load,
     "prefill ~350": pre,
