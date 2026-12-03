@@ -60,7 +60,8 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory, staging: GPUBuffer | undefined, pending: Promise<void> | undefined, panic: string | undefined;
-  let lastRun: Uint32Array | undefined, ahead: GPUCommandBuffer | undefined; // the last token's dispatches; the next token's commands
+  let lastRun: Uint32Array | undefined; // the last program run, for profile()
+  const ahead = new Map<string, { prog: Uint32Array; cb: GPUCommandBuffer }>(); // per program: its next run's commands
   const bufs: GPUBuffer[] = [], kernels: GPUComputePipeline[] = [], codes: string[] = [], binds: Bind[] = [], regex: Record<string, RegExp> = {};
   const u8 = (p: number, n: number) => new Uint8Array(mem.buffer, p, n);
   const u32 = (p: number, n: number) => new Uint32Array(mem.buffer, p, n);
@@ -113,12 +114,12 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     gpu_kernel: (p: number, n: number) => mk.kernel(str(p, n)),
     gpu_bind: (k: number, p: number, n: number) => mk.bind(k, [...u32(p, n)]),
     gpu_run: (p: number, n: number) => {
-      // Every token runs the same dispatches (the token id is in a buffer), so the next token's commands are
-      // encoded right after this submit, while the GPU is busy, and the next call only submits them.
-      const prog = u32(p, n * 4), same = lastRun?.length === prog.length && prog.every((v, i) => v === lastRun![i]);
-      device.queue.submit([same && ahead ? ahead : encode(prog)]);
-      if (!same) lastRun = prog.slice();
-      ahead = encode(lastRun!);
+      // A program (decode: a token; prefill: a chunk of prompt tokens) runs the same dispatches every time (tokens and
+      // positions are in a buffer), so its next run's commands are encoded right after this submit, while the GPU is busy.
+      const prog = u32(p, n * 4), key = `${p}:${n}`, a = ahead.get(key), same = a?.prog.every((v, i) => v === prog[i]);
+      device.queue.submit([same ? a!.cb : encode(prog)]);
+      lastRun = same ? a!.prog : prog.slice();
+      ahead.set(key, { prog: lastRun, cb: encode(lastRun) });
     },
     gpu_read: (b: number, p: number, n: number) => {
       if (!staging || staging.size < n) staging = device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
@@ -263,7 +264,7 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     const label = ([bg]: (typeof prog)[number]) => {
       const code = codes[binds[bg]![2]]!, c = (n: string) => code.match(new RegExp(`const ${n} = (\\w+)`))?.[1]?.replace(/u$/, "");
       const name = code.match(/^\/\/ (\w+):/m)?.[1] ?? "?";
-      return name === "matvec" ? `matvec ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}` : name;
+      return name === "matvec" || name === "matmul" ? `${name} ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}` : name;
     };
     const time = async (ds: typeof prog) => {
       const t = performance.now(), e = device.createCommandEncoder(), pass = e.beginComputePass();
@@ -283,6 +284,14 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     }
     ex.reset();
     return { dispatches: prog.length, gpu_ms_per_token: r2(all), kernels: kernels.sort((a, b) => b.ms_per_token - a.ms_per_token) };
+  }
+
+  // The first GPU run after a load is slow (~0.5 s for a 1B model, once: the weights' first touch?), so pay it here,
+  // while "loading", instead of on the first message: a prefill and a decode step, then forget them. A restored
+  // snapshot keeps its context, so it skips this.
+  if (!S) {
+    for await (const _ of generate("Hello, world", { max: 2 }));
+    ex.reset();
   }
 
   return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, profile, app: S?.app as any, meta, device };

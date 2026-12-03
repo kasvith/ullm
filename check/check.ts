@@ -5,7 +5,8 @@ import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
 import type { Request } from "../host/worker.ts";
 
-type Ref = { messages: Message[]; prompt: string; prompt_ids: number[]; toks: [string, number[]][]; gen_ids: number[]; text: string | null };
+type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: string };
+type Ref = { messages: Message[]; prompt: string; prompt_ids: number[]; toks: [string, number[]][]; gen_ids: number[]; text: string | null; long?: Gen };
 type Result = Record<string, any> & { model: string; pass: boolean };
 
 const model = new URLSearchParams(location.search).get("model");
@@ -34,7 +35,7 @@ if (model) {
     });
     frame.remove();
     pass &&= r.pass;
-    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
+    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} long=${r.long_match} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
   }
   out.className = pass ? "ok" : "bad";
   out.textContent = rows.join("\n");
@@ -67,8 +68,18 @@ async function check(model: string): Promise<Result> {
       res.prefill_ms = Math.round(first - t);
       res.decode_tok_s = +((n - 1) / ((end - first) / 1e3)).toFixed(1);
     }
+    if (ref.long) {
+      // several prefill chunks: later chunks attend to the cache earlier ones wrote
+      const ids: number[] = [];
+      llm.reset();
+      for await (const _ of llm.generate(ref.long.prompt, { temp: 0, max: ref.long.gen_ids.length, ids }));
+      let k = 0;
+      while (k < ids.length && ids[k] === ref.long.gen_ids[k]) k++;
+      res.long_match = `${k}/${ref.long.gen_ids.length}`;
+      res.long_ok = same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) && (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
+    }
     Object.assign(res, await snapshotRoundTrip(llm, ref.prompt));
-    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.snap_ok;
+    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.long_ok !== false && res.snap_ok;
   } catch (e) {
     res.error = String((e as Error).stack ?? e);
   }

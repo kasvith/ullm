@@ -2,13 +2,14 @@
 // NORM: x RMS-normalized first (x * rsqrt(mean(x^2) + EPS) * nw). The lanes of a row read all of x once anyway,
 // so they sum its squares on the way and the scale lands on the reduced dot product: no extra pass, no extra barrier.
 // 4 rows per workgroup, 64 threads per row, 16-byte weight loads; 2D grid past 65535 workgroups.
-// consts: ROWS, COLS, CQ (16-byte chunks per row), ADD, GLU, NORM, EPS. prelude: PER, dotq (reads xv), bias, up, act, nw
+// consts: ROWS, COLS, CQ (16-byte chunks per row), ADD, GLU, NORM, EPS. prelude: PER, dotq (reads xv), uw, bias, act, nw
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
 var<workgroup> red: array<vec4f, 256>;
 
 fn xv(i: u32) -> vec4f { return x[i] * nw(i); }
+fn up(j: u32, i: u32) -> f32 { return dotq(uw(j), i); }
 fn sq(i: u32) -> f32 { // sum of squares of the x elements chunk i multiplies
   var s = 0.0;
   for (var k = 0u; k < PER / 4u; k++) { let v = x[i * (PER / 4u) + k]; s += dot(v, v); }
