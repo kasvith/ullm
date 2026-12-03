@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Globe } from "lucide-react";
+import { Globe, SlidersHorizontal } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Slider } from "@/components/ui/slider";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
 import { go, ModelPicker } from "./ModelPicker.tsx";
@@ -20,6 +22,22 @@ const QUANT_NOTES: Record<Quant, string> = {
   8: "Same output as 16-bit on every model ullm is tested with, at about half the size.",
   4: "About a third of the size, and the fastest. A little less exact; the smallest models feel it most.",
 };
+// a reply's settings: how varied (temperature), and how long at most
+const LENGTHS = [128, 256, 512, 1024, 2048];
+const tempNote = (t: number) =>
+  t === 0
+    ? "Always the likeliest next word: the same question gets the same reply."
+    : t <= 0.5
+      ? "Mostly the likeliest words, with a little variety."
+      : t <= 1
+        ? "Varied replies that stay on topic."
+        : "Very varied: replies may wander off.";
+// kept across reloads (a model or weights change reloads the page)
+const stored = (k: string, ok: (v: number) => boolean, d: number) => {
+  const v = Number(localStorage.getItem(k) ?? NaN);
+  return ok(v) ? v : d;
+};
+const MOD = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘" : "Ctrl ";
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
@@ -48,8 +66,8 @@ export function App() {
   const [load, setLoad] = useState<Load | null>({ got: 0, total: 0, resuming: false }); // null when idle
   const [status, setStatus] = useState<Status>({ text: "Enter to send" });
   const [draft, setDraft] = useState("");
-  const [temp, setTemp] = useState(0);
-  const [max, setMax] = useState(256);
+  const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, 0));
+  const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), 256));
   const log = useRef<HTMLDivElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
     file = useRef<HTMLInputElement>(null);
@@ -92,6 +110,10 @@ export function App() {
   // oxlint-disable-next-line react-hooks/exhaustive-deps, react/set-state-in-effect, react/exhaustive-effect-dependencies -- load once, on mount
   useEffect(() => void start(), []);
   useEffect(() => void (busy || input.current?.focus()), [busy]);
+  useEffect(() => {
+    localStorage.setItem("ullm.temp", String(temp));
+    localStorage.setItem("ullm.max", String(max));
+  }, [temp, max]);
   // oxlint-disable-next-line react/exhaustive-effect-dependencies -- follow the log as turns and the reply grow
   useEffect(() => void (log.current && (log.current.scrollTop = log.current.scrollHeight)), [turns, reply]);
 
@@ -286,48 +308,34 @@ export function App() {
           </div>
         </div>
 
-        <form onSubmit={send} className="mx-auto w-full max-w-[680px] flex-none px-8 pb-7 narrow:px-3 narrow:pb-3">
+        {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
+            (keys from its fields bubble up here) */}
+        {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+        <form
+          onSubmit={send}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            if (e.metaKey || e.ctrlKey || e.target === input.current) {
+              e.preventDefault();
+              e.currentTarget.requestSubmit();
+            }
+          }}
+          className="mx-auto w-full max-w-[680px] flex-none px-8 pb-7 narrow:px-3 narrow:pb-3"
+        >
           <div className="rounded-[14px] border bg-card shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground">
             <textarea
               ref={input}
               rows={3}
               placeholder="Ask something"
-              title="Enter to send, Shift+Enter for a new line"
+              title={`Enter or ${MOD}Enter to send, Shift+Enter for a new line`}
               aria-label="Message"
               disabled={busy}
               value={draft}
               className="block max-h-48 w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:pt-3.5"
               onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) =>
-                e.key === "Enter" && !e.shiftKey && (e.preventDefault(), e.currentTarget.form?.requestSubmit())
-              }
             />
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2 pr-2 pl-4.5 text-muted-foreground narrow:gap-x-3 narrow:pl-4">
-              <label className="flex items-center gap-2" title="0 always picks the likeliest token">
-                <span className="narrow:hidden">Temperature</span>
-                <span className="hidden narrow:inline">Temp</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={2}
-                  step={0.1}
-                  value={temp}
-                  onChange={(e) => setTemp(+e.target.value)}
-                  className="h-8 w-14 rounded-[7px] border bg-background px-2 text-foreground"
-                />
-              </label>
-              <label className="flex items-center gap-2" title="Longest reply, in tokens">
-                <span className="narrow:hidden">Max tokens</span>
-                <span className="hidden narrow:inline">Max</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={2048}
-                  value={max}
-                  onChange={(e) => setMax(+e.target.value)}
-                  className="h-8 w-16 rounded-[7px] border bg-background px-2 text-foreground"
-                />
-              </label>
+            <div className="flex items-center gap-2 p-2 text-muted-foreground">
+              <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
               <output
                 className={cn(
                   "ml-auto min-w-[11ch] text-right tabular-nums narrow:hidden",
@@ -339,15 +347,53 @@ export function App() {
               <Button
                 type="submit"
                 disabled={busy}
-                className="h-11 rounded-[10px] px-5.5 text-xs font-semibold narrow:ml-auto"
+                aria-keyshortcuts="Meta+Enter Control+Enter"
+                className="h-11 gap-2.5 rounded-[10px] px-4.5 text-xs font-semibold narrow:ml-auto narrow:px-5.5"
               >
                 Send
+                <kbd className="font-normal text-background/55 narrow:hidden">{MOD}↵</kbd>
               </Button>
             </div>
           </div>
           {status.bad && <p className="mt-2 hidden px-1 text-destructive narrow:block">{status.text}</p>}
         </form>
       </main>
+    </div>
+  );
+}
+
+// how the weights sit on the GPU; a change reloads the page (a fresh page gets a fresh GPU device)
+// one of a few choices, as a row of buttons
+function Segmented<T extends number>({
+  options,
+  value,
+  label,
+  onPick,
+  disabled,
+}: {
+  options: T[];
+  value: T;
+  label: (v: T) => string;
+  onPick: (v: T) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="grid auto-cols-fr grid-flow-col gap-[3px] rounded-[11px] border p-[3px]">
+      {options.map((o) => (
+        <button
+          key={o}
+          type="button"
+          aria-pressed={o === value}
+          disabled={disabled}
+          onClick={() => o !== value && onPick(o)}
+          className={cn(
+            "h-10 rounded-lg font-semibold tabular-nums disabled:opacity-50",
+            o === value ? "bg-foreground text-background" : "text-soft hover:bg-secondary",
+          )}
+        >
+          {label(o)}
+        </button>
+      ))}
     </div>
   );
 }
@@ -367,25 +413,77 @@ function Weights({
   return (
     <fieldset className={cn("flex min-w-0 flex-col gap-2", className)}>
       <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
-      <div className="grid grid-cols-3 gap-[3px] rounded-[11px] border p-[3px]">
-        {([0, 8, 4] as Quant[]).map((q) => (
-          <button
-            key={q}
-            type="button"
-            aria-pressed={q === quant}
-            disabled={disabled}
-            onClick={() => q !== quant && go(model, q)}
-            className={cn(
-              "h-10 rounded-lg font-semibold disabled:opacity-50",
-              q === quant ? "bg-foreground text-background" : "text-soft hover:bg-secondary",
-            )}
-          >
-            {QUANTS[q]}
-          </button>
-        ))}
-      </div>
+      <Segmented
+        options={[0, 8, 4] as Quant[]}
+        value={quant}
+        label={(q) => QUANTS[q]}
+        onPick={(q) => go(model, q)}
+        disabled={disabled}
+      />
       <p className="leading-relaxed text-muted-foreground">{QUANT_NOTES[quant]} Changing it reloads the model.</p>
     </fieldset>
+  );
+}
+
+// the next reply's settings, behind a button that says what they are
+function Settings({
+  temp,
+  max,
+  setTemp,
+  setMax,
+}: {
+  temp: number;
+  max: number;
+  setTemp: (t: number) => void;
+  setMax: (n: number) => void;
+}) {
+  const t = String(temp);
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          aria-label={`Reply settings: temperature ${t}, up to ${max} tokens`}
+          className="h-11 gap-2 rounded-[10px] px-2.5 text-xs font-normal text-soft hover:bg-secondary dark:hover:bg-secondary"
+        >
+          <SlidersHorizontal className="size-4" />
+          <span className="tabular-nums">
+            <span className="narrow:hidden">Temperature </span>
+            {t}, <span className="narrow:hidden">up to </span>
+            {max} tokens
+          </span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={10}
+        className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-6 rounded-[14px] p-4 font-mono text-xs"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-baseline justify-between">
+            <span className="font-semibold">Temperature</span>
+            <span className="text-soft tabular-nums">{t}</span>
+          </div>
+          <Slider
+            aria-label="Temperature"
+            min={0}
+            max={2}
+            step={0.1}
+            value={[temp]}
+            onValueChange={([v]) => setTemp(Math.round(v! * 10) / 10)}
+            className="py-1.5"
+          />
+          <p className="leading-relaxed text-muted-foreground">{tempNote(temp)}</p>
+        </div>
+        <fieldset className="flex min-w-0 flex-col gap-2">
+          <legend className="mb-3 font-semibold">Longest reply, in tokens</legend>
+          <Segmented options={LENGTHS} value={max} label={String} onPick={setMax} />
+          <p className="leading-relaxed text-muted-foreground">A token is about three quarters of a word.</p>
+        </fieldset>
+      </PopoverContent>
+    </Popover>
   );
 }
 
