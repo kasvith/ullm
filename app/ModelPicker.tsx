@@ -1,5 +1,5 @@
-import { ChevronsUpDown } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, ChevronsUpDown } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { cachedModels } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -64,9 +64,14 @@ async function catalog(q: string, quant: number): Promise<Row[] | string> {
   }
 }
 
-// a fresh page gets a fresh GPU device
-const pick = (id: string) =>
-  (location.search = `?model=${encodeURIComponent(id)}&quant=${new URLSearchParams(location.search).get("quant") ?? 8}`);
+// load a model: a fresh page gets a fresh GPU device
+export const go = (id: string, quant: number) => (location.search = `?model=${encodeURIComponent(id)}&quant=${quant}`);
+const gbText = (gb: number) => `${gb.toFixed(gb < 1 ? 2 : 1)} GB`;
+
+// marks the model that's loaded; keeps the other rows' names aligned with it
+function Current({ on }: { on: boolean }) {
+  return <span className="w-3.5 shrink-0">{on && <Check className="size-3.5 text-meter" />}</span>;
+}
 
 function RepoId({ id }: { id: string }) {
   const at = id.indexOf("/") + 1;
@@ -78,7 +83,8 @@ function RepoId({ id }: { id: string }) {
   );
 }
 
-export function ModelPicker({ model, quant }: { model: string; quant: number }) {
+// The model, as a button that opens a searchable list; children go under the list (the weights, on a phone).
+export function ModelPicker({ model, quant, children }: { model: string; quant: number; children?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
@@ -118,6 +124,8 @@ export function ModelPicker({ model, quant }: { model: string; quant: number }) 
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);
+  const pick = (id: string) => go(id, quant);
+  const at = model.indexOf("/") + 1;
   const typed = q.trim(),
     asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
 
@@ -125,27 +133,43 @@ export function ModelPicker({ model, quant }: { model: string; quant: number }) 
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
-          variant="ghost"
-          size="sm"
+          variant="outline"
           // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a button that opens a searchable list (ARIA combobox)
           role="combobox"
           aria-expanded={open}
           aria-controls="model-list"
-          aria-label="Model"
-          className="min-w-0 flex-1 justify-between px-2 font-normal"
+          aria-label={`Model: ${model}`}
+          className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:py-2 narrow:pl-3 dark:bg-card dark:hover:bg-secondary"
         >
-          <RepoId id={model} />
-          <ChevronsUpDown className="opacity-50" />
+          <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
+            <span className="text-xs text-muted-foreground">{model.slice(0, at)}</span>
+            <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[22px]">
+              {model.slice(at)}
+            </span>
+          </span>
+          <ChevronsUpDown className="size-4.5 text-soft" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-[min(560px,calc(100vw-24px))] p-0 font-mono">
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={10}
+        className="w-[min(560px,calc(100vw-24px))] rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)]"
+      >
         <Command shouldFilter={false}>
           <CommandInput placeholder="Search Hugging Face models" value={q} onValueChange={setQ} />
-          <CommandList id="model-list" className="max-h-[min(420px,60vh)]">
+          <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
+            Weight sizes at {quant ? `${quant}-bit` : "16-bit"}. Models under 8B parameters.
+          </p>
+          <CommandList
+            id="model-list"
+            className="max-h-[min(380px,calc(var(--radix-popover-content-available-height)-110px))]"
+          >
             {list.note && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{list.note}</p>}
             {asTyped && (
               <CommandGroup>
-                <CommandItem value={`load:${typed}`} onSelect={() => pick(typed)}>
+                <CommandItem value={`load:${typed}`} onSelect={() => pick(typed)} className="h-11">
+                  <Current on={false} />
                   Load {typed}
                 </CommandItem>
               </CommandGroup>
@@ -153,22 +177,24 @@ export function ModelPicker({ model, quant }: { model: string; quant: number }) 
             {list.local.length > 0 && (
               <CommandGroup heading="Downloaded">
                 {list.local.map((r) => (
-                  <CommandItem key={r.id} value={r.id} disabled={!!r.why} onSelect={() => pick(r.id)}>
+                  <CommandItem key={r.id} value={r.id} disabled={!!r.why} onSelect={() => pick(r.id)} className="h-11">
+                    <Current on={r.id === model} />
                     <RepoId id={r.id} />
                     <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                      {r.why || `${r.gb.toFixed(1)} GB`}
+                      {r.why || gbText(r.gb * ON_GPU[quant]!)}
                     </span>
                   </CommandItem>
                 ))}
               </CommandGroup>
             )}
             {runs.length > 0 && (
-              <CommandGroup heading={list.local.length ? "Hugging Face" : undefined}>
+              <CommandGroup heading="On Hugging Face">
                 {runs.map((r) => (
-                  <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)}>
+                  <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)} className="h-11">
+                    <Current on={r.id === model} />
                     <RepoId id={r.id} />
                     <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                      {r.gb.toFixed(1)} GB
+                      {gbText(r.gb * ON_GPU[quant]!)}
                     </span>
                   </CommandItem>
                 ))}
@@ -177,7 +203,8 @@ export function ModelPicker({ model, quant }: { model: string; quant: number }) 
             {wont.length > 0 && (
               <CommandGroup heading="Can't load these yet">
                 {wont.map((r) => (
-                  <CommandItem key={r.id} value={r.id} disabled>
+                  <CommandItem key={r.id} value={r.id} disabled className="h-11">
+                    <Current on={false} />
                     <RepoId id={r.id} />
                     <span className="ml-auto shrink-0 pl-4 whitespace-nowrap">{r.why}</span>
                   </CommandItem>
@@ -186,6 +213,7 @@ export function ModelPicker({ model, quant }: { model: string; quant: number }) 
             )}
           </CommandList>
         </Command>
+        {children}
       </PopoverContent>
     </Popover>
   );

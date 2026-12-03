@@ -419,6 +419,14 @@ export async function boot({
     await device.queue.onSubmittedWorkDone();
   }
 
+  // what the page shows of the model: its parameters (from the safetensors headers), and the GPU memory it holds
+  const params = files.reduce((a, f) => {
+    if (!f.s) return a;
+    const head = JSON.parse(dec.decode(f.bytes.subarray(8))) as Record<string, { shape?: number[] }>;
+    return a + Object.values(head).reduce((n, t) => n + (t.shape?.reduce((x, y) => x * y, 1) ?? 0), 0);
+  }, 0);
+  const gpuBytes = bufs.reduce((a, b) => a + b.size, 0); // weights, KV cache and scratch
+
   return {
     generate,
     tokenize,
@@ -431,6 +439,8 @@ export async function boot({
     device,
     model,
     quant,
+    params,
+    gpuBytes,
   };
 }
 

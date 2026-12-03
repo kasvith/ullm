@@ -1,53 +1,38 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
-/* ullm palette: cool paper and ink; the one color is the highlighter marking tokens (and the weights meter) */
+@custom-variant narrow (@media (max-width: 880px));
+
+/* ullm palette: cool paper and ink; amber marks only what is live (tokens being written, weights loading).
+   Tokens are light-dark() pairs, so an element's color-scheme picks the set: the page follows the system, and the
+   model panel (.die) is always dark. */
 :root {
+  color-scheme: light dark;
   --radius: 0.5rem;
-  --background: #f5f6f7;
-  --foreground: #1b1d21;
-  --card: #ffffff;
-  --card-foreground: #1b1d21;
-  --popover: #ffffff;
-  --popover-foreground: #1b1d21;
-  --primary: #1b1d21;
-  --primary-foreground: #f5f6f7;
-  --secondary: #e9ebee;
-  --secondary-foreground: #1b1d21;
-  --muted: #e9ebee;
-  --muted-foreground: #6c717a;
-  --accent: #ffe98a;
-  --accent-foreground: #1b1d21;
-  --destructive: #b8392b;
-  --border: #dcdfe3;
-  --input: #dcdfe3;
-  --ring: #1b1d21;
-  --mark: #ffe98a;
-  --meter: #e0a500;
+  --background: light-dark(#f5f6f7, #17181b);
+  --foreground: light-dark(#1b1d21, #e6e7e9);
+  --card: light-dark(#ffffff, #1d1f23);
+  --card-foreground: light-dark(#1b1d21, #e6e7e9);
+  --popover: light-dark(#ffffff, #1d1f23);
+  --popover-foreground: light-dark(#1b1d21, #e6e7e9);
+  --primary: light-dark(#1b1d21, #e6e7e9);
+  --primary-foreground: light-dark(#f5f6f7, #17181b);
+  --secondary: light-dark(#e9ebee, #26282d);
+  --secondary-foreground: light-dark(#1b1d21, #e6e7e9);
+  --muted: light-dark(#e9ebee, #26282d);
+  --muted-foreground: light-dark(#6c717a, #8d9299);
+  --soft: light-dark(#4a4f57, #a9adb4);
+  --accent: light-dark(#e9ebee, #26282d); /* hover and selection: neutral, amber is for what's live */
+  --accent-foreground: light-dark(#1b1d21, #e6e7e9);
+  --destructive: light-dark(#b8392b, #ff7f70);
+  --border: light-dark(#dcdfe3, #2c2e33);
+  --input: light-dark(#dcdfe3, #2c2e33);
+  --ring: light-dark(#1b1d21, #e6e7e9);
+  --mark: light-dark(#ffe98a, rgb(242 194 48 / 0.22));
+  --meter: light-dark(#e0a500, #f2c230);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #17181b;
-    --foreground: #e6e7e9;
-    --card: #1d1f23;
-    --card-foreground: #e6e7e9;
-    --popover: #1d1f23;
-    --popover-foreground: #e6e7e9;
-    --primary: #e6e7e9;
-    --primary-foreground: #17181b;
-    --secondary: #26282d;
-    --secondary-foreground: #e6e7e9;
-    --muted: #26282d;
-    --muted-foreground: #8d9299;
-    --accent: rgb(242 194 48 / 0.22);
-    --accent-foreground: #e6e7e9;
-    --destructive: #ff7f70;
-    --border: #2c2e33;
-    --input: #2c2e33;
-    --ring: #e6e7e9;
-    --mark: rgb(242 194 48 / 0.22);
-    --meter: #f2c230;
-  }
+.die {
+  color-scheme: dark;
 }
 
 @theme inline {
@@ -63,6 +48,7 @@
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
+  --color-soft: var(--soft);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
@@ -75,8 +61,8 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --font-serif: ui-serif, "New York", Charter, Georgia, serif;
+  --font-mono: "Martian Mono Variable", ui-monospace, Menlo, Consolas, monospace;
+  --font-serif: "Literata Variable", Charter, Georgia, serif;
   --animate-blink: blink 1s steps(2) infinite;
   @keyframes blink {
     50% { opacity: 0; }
@@ -85,5 +71,5 @@
 
 @layer base {
   * { @apply border-border; }
-  body { @apply m-0 bg-background font-mono text-[13px] leading-normal text-foreground; }
+  body { @apply m-0 bg-background font-mono text-xs leading-normal text-foreground; font-stretch: 87.5%; }
 }
