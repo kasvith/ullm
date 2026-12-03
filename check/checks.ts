@@ -25,9 +25,8 @@ export type Result = Record<string, any> & { model: string; pass: boolean };
 const AGREE = { 8: 0.9, 4: 0.5 };
 const DEEP = 1500; // decode speed is also measured this deep into a context
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-// Llama 3's chat template writes today's date (strftime_now); a ref has the day it was made
-const undated = (s: string) => s.replace(/Today Date: \d\d \w+ \d{4}/, "Today Date: -");
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
+const undated = (s: string) => s.replace(/Today Date: \d\d \w{3} \d{4}/, "Today Date: -"); // Llama 3's: strftime_now
 
 export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
   const res: Result = { model: id, pass: false },

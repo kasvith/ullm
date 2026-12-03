@@ -20,7 +20,7 @@ export default defineConfig(({ command }) => ({
     host: "127.0.0.1", // WebGPU needs a secure context: localhost is one
     port: 8080,
     strictPort: true,
-    watch: { ignored: ["**/models/**", "**/runtime/target/**"] },
+    watch: { ignored: ["**/models/**", "**/runtime/target/**", "**/.claude/**"] }, // .claude: agents' worktrees
   },
   build: { target: "esnext" },
 }));

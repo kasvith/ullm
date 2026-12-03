@@ -1,5 +1,5 @@
 {
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
   "printWidth": 120,
-  "ignorePatterns": ["dist", "runtime/target", "models", "check/refs", "*.md", "*.json", "*.jsonc", "*.css", "*.html", "*.yml", "*.yaml"]
+  "ignorePatterns": ["dist", "runtime/target", "models", ".claude", "check/refs", "*.md", "*.json", "*.jsonc", "*.css", "*.html", "*.yml", "*.yaml"]
 }

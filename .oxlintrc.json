@@ -19,7 +19,8 @@
   "ignorePatterns": [
     "dist/**",
     "runtime/target/**",
-    "models/**"
+    "models/**",
+    ".claude/**"
   ],
   "rules": {
     "react/react-in-jsx-scope": "off",
