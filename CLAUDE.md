@@ -103,5 +103,6 @@ variants), sometimes a kernel, `ModelPicker.tsx`'s `TYPES`, and a new ref in `ch
 - Parallel agents work in Claude Code's own worktrees (the Agent tool's `isolation: "worktree"`), never in git
   worktrees made by hand beside the repo. A new worktree has no `models/` or `node_modules/`: symlink the main
   checkout's `models/` into it and run `bun install`. Give each agent its own dev-server port
-  (`bun --bun vite --port <n>`).
+  (`bun --bun vite --port <n>`). GPU scripts (`verify`, `check:models`, `bench`) take turns across worktrees through a lock in the
+  shared `.git`, so parallel agents' timings don't overlap; a waiting run prints `waiting for the GPU`.
 - Each file opens with a plain-English comment on what it is and how it fits. Keep those current when behavior changes.
