@@ -146,14 +146,14 @@ struct Rt {
     tok: tok::Tok,
     kernels: HashMap<String, u32>,
     prog: Vec<[u32; 4]>, // decode: (bind group, x, y, z) replayed every token
-    pre: Vec<[u32; 4]>,  // prefill: the same for a chunk of up to CHUNK prompt tokens
+    pre: [Vec<[u32; 4]>; PRE.len()], // prefill: the same for a chunk of up to PRE[i].0 prompt tokens
     params: u32,         // [pos0, n, n tokens]: decode n = 1
     logits_buf: u32,
     logits: Vec<f32>,
     best_buf: u32, // argmax of the logits, computed on the GPU
     best: [u32; 2], // its readbacks: sample() takes best[cur]; a step run ahead reads into the other
     cur: usize,
-    prompt: usize, // hist[..prompt] came as a prompt: it runs through the prefill program, even a token alone (below)
+    prompt: usize, // hist[..prompt] came as a prompt: it runs through a prefill program, even a token alone (below)
     ahead: bool, // the GPU has run hist[pos] ahead, on its own argmax: the token sample() is about to pick (greedy)
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
     act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
@@ -169,6 +169,13 @@ struct Rt {
 }
 
 const CHUNK: u32 = 128; // prefill: prompt tokens per run
+// The prefill programs, (most tokens, T): a chunk runs the shortest that fits. Their matmuls: T = 0, matmul.wgsl's
+// tiles of 32 tokens, which a few tokens mostly leave idle; else matmulrow.wgsl, a row per thread, which reads the
+// weights once per T tokens. Ms to the first token of n = 1 / 16 / 32 / 48 new on a cached context, M1 Pro:
+//   Qwen2.5-0.5B q4: tiles 37 / 38 / 39 / 58; T = 1 10 / 53; T = 8 18 / 23 / 33 / 51; T = 16 - / 36 / 42 / 49
+//   Qwen2.5-0.5B q8: tiles 37 / 37 / 38 / 57; T = 8 - / 32 / 44 / 69; T = 16 - / 37 / 45 / 52
+//   Llama-3.2-1B q8: tiles 70 / 70 / 71 / 123; T = 8 - / 59 / 82 / 153; T = 16 - / 55 / 83 / 123
+const PRE: [(u32, u32); 5] = [(CHUNK, 0), (48, 16), (32, 0), (16, 8), (1, 1)];
 
 // The head matvec and matmul share: shapes, flags, and the optional gate/up, bias and norm bindings (from binding
 // `at` on: returns their buffers).
@@ -242,9 +249,13 @@ impl Rt {
         let bg = self.bind(k, bufs);
         self.prog.push([bg, x, y, 1]);
     }
-    fn op_pre(&mut self, k: u32, bufs: &[u32], x: u32, y: u32) {
+    // into each prefill program: the workgroup counts for a chunk of up to c tokens
+    fn op_pre(&mut self, k: u32, bufs: &[u32], xy: impl Fn(u32) -> (u32, u32)) {
         let bg = self.bind(k, bufs);
-        self.pre.push([bg, x, y, 1]);
+        for (p, &(c, _)) in self.pre.iter_mut().zip(&PRE) {
+            let (x, y) = xy(c);
+            p.push([bg, x, y, 1]);
+        }
     }
     // decode: y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = act(W[r,:]·x) * (up[r,:]·x); else act: y[r] =
     // act(W[r,:]·x + bias[r]). norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of
@@ -266,12 +277,28 @@ impl Rt {
         let wgs = rows.div_ceil(256 / lpr);
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }
-    // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows])
+    // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows]), per program (PRE): as matmul.wgsl's
+    // tiles, or a row per thread (matmulrow.wgsl), summed in the same order, so a token's results don't depend on how
+    // its prompt was chunked
     #[allow(clippy::too_many_arguments)]
     fn matmul(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
         let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 4);
-        let k = self.kernel(include_str!("wgsl/matmul.wgsl"), &format!("{head}const US = {}u;", if up.is_some() { 2048 } else { 1 }));
-        self.op_pre(k, &[vec![self.params, w.buf, x, y], extra].concat(), rows.div_ceil(64), CHUNK / 32);
+        let bufs = [vec![self.params, w.buf, x, y], extra].concat();
+        // matmulrow's weights j4 .. j4 + 3 of a chunk times its scale s: exactly matmul's unq * s, but q4's nibbles masked
+        // in place (Q4's dotq) and q8's bytes unpacked 4 at a time
+        let unq4 = match w.quad.per {
+            32 => "fn unq4(w: vec4u, j4: u32, s: f32) -> vec4f { let v = vec4u(w[j4 / 2u]); if ((j4 & 1u) == 0u) { return (vec4f(v & vec4u(0xfu, 0xf00u, 0xf0000u, 0xf000000u)) - vec4f(8.0, 0x1p11, 0x1p19, 0x1p27)) * (s * vec4f(1.0, 0x1p-8, 0x1p-16, 0x1p-24)); } return (vec4f(v & vec4u(0xf0u, 0xf000u, 0xf00000u, 0xf0000000u)) - vec4f(0x1p7, 0x1p15, 0x1p23, 0x1p31)) * (s * vec4f(0x1p-4, 0x1p-12, 0x1p-20, 0x1p-28)); }",
+            16 => "fn unq4(w: vec4u, j4: u32, s: f32) -> vec4f { return vec4f(unpack4xI8(w[j4])) * s; }",
+            _ => "fn unq4(w: vec4u, j4: u32, s: f32) -> vec4f { let j = 4u * j4; return vec4f(unq(w, j), unq(w, j + 1u), unq(w, j + 2u), unq(w, j + 3u)) * s; }",
+        };
+        for (i, &(c, t)) in PRE.iter().enumerate() {
+            let k = match t {
+                0 => self.kernel(include_str!("wgsl/matmul.wgsl"), &format!("{head}const US = {}u;", if up.is_some() { 2048 } else { 1 })),
+                _ => self.kernel(include_str!("wgsl/matmulrow.wgsl"), &format!("{head}const T = {t}u;\n{unq4}")),
+            };
+            let bg = self.bind(k, &bufs);
+            self.pre[i].push([bg, rows.div_ceil(64), c.div_ceil(if t == 0 { 32 } else { t }), 1]);
+        }
     }
 }
 
@@ -501,7 +528,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         tok,
         kernels: HashMap::new(),
         prog: Vec::new(),
-        pre: Vec::new(),
+        pre: Default::default(),
         params: buf((2 + CHUNK) * 4),
         logits_buf: buf(vocab * 4),
         logits: vec![0.0; vocab as usize],
@@ -565,7 +592,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         };
         let k = r.kernel(include_str!("wgsl/rmsnorm.wgsl"), &format!("{dims}\n{}\n{lnh}", nw.ty));
         let bufs = [&[src, nw.buf, dst][..], nb.map(|b| b.buf).as_slice()].concat();
-        if pre { r.op_pre(k, &bufs, c, 1) } else { r.op(k, &bufs, 1, 1) }
+        if pre { r.op_pre(k, &bufs, |c| (c, 1)) } else { r.op(k, &bufs, 1, 1) }
     };
 
     let k_embed = r.kernel(
@@ -573,7 +600,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         &format!("{dims}\nconst QOFF = {}u;\n{}\nfn sw(k: u32) -> f32 {{ return {}; }}", embed.groups, embed.quad.unq, embed.quad.scale.replace("B[", "W[")),
     );
     r.op(k_embed, &[p, embed.buf, x, r.best_buf], d.div_ceil(64), 1);
-    r.op_pre(k_embed, &[p, embed.buf, xs, r.best_buf], d.div_ceil(64), c);
+    r.op_pre(k_embed, &[p, embed.buf, xs, r.best_buf], |c| (d.div_ceil(64), c));
     for l in 0..layers {
         let name = |s: &str| format!("model.layers.{l}.{s}");
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
@@ -637,9 +664,9 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         };
         r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
-        r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
+        r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), |c| (nh + nkv, c));
         let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{attn_head} const BQ = {bq}u;\n{tred}"));
-        r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], nh, c / bq);
+        r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], |c| (nh, c.div_ceil(bq)));
         if !ln {
             r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
         }
@@ -650,7 +677,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         r.matmul(m2, None, false, m2_b, None, gs, xs, d, f, true);
     }
     let k_last = r.kernel(include_str!("wgsl/last.wgsl"), &format!("const D = {d}u;"));
-    r.op_pre(k_last, &[p, xs, x], d.div_ceil(64), 1);
+    r.op_pre(k_last, &[p, xs, x], |_| (d.div_ceil(64), 1));
     let tail = r.prog.len();
     let fin = if ln { "model.final_layernorm" } else { "model.norm" };
     norm(&mut r, w(&format!("{fin}.weight")), get(&format!("{fin}.bias")), x, xn, false);
@@ -661,14 +688,16 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const V = {vocab}u;"));
     r.op(k_argmax, &[r.logits_buf, r.best_buf], 1, 1);
     let tail = r.prog[tail..].to_vec(); // final norm, lm_head, argmax: prefill's last token goes through them too
-    r.pre.extend(tail);
+    for p in &mut r.pre {
+        p.extend(&tail);
+    }
 
     log(&format!(
         "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} {} | {} kernels, {} dispatches/token, {} per prefill chunk",
         if bits > 0 { format!("q{bits}") } else { mdtype.to_lowercase() },
         r.kernels.len(),
         r.prog.len(),
-        r.pre.len()
+        r.pre[0].len()
     ));
     unsafe { RT = Some(r) };
     ctx
@@ -769,8 +798,8 @@ pub extern "C" fn reset() {
     r.ahead = false;
 }
 
-/// Run the next unprocessed tokens: a generated one (decode), or a prompt's, up to CHUNK through the prefill
-/// program.
+/// Run the next unprocessed tokens: a generated one (decode), or a prompt's, up to CHUNK through the shortest
+/// prefill program that fits.
 /// Returns 1 when that was the last of them, after starting the readback of the next token's logits
 /// (logits = 0: just the GPU's argmax): host awaits it, then calls sample().
 #[unsafe(no_mangle)]
@@ -787,10 +816,10 @@ pub extern "C" fn forward(logits: u32) -> i32 {
     }
     let n = (r.hist.len() - r.pos).min(CHUNK as usize);
     let params = [&[r.pos as u32, n as u32], &r.hist[r.pos..r.pos + n]].concat();
-    // A prompt's tokens all go through the prefill program, the last one too when it runs alone (a prompt cached
+    // A prompt's tokens all go through a prefill program, the last one too when it runs alone (a prompt cached
     // but for its last token, or one CHUNK·k + 1 long): decode's kernels round differently, so the same prompt would
     // otherwise answer differently depending on how much of it was cached. Generated tokens go through decode.
-    let prog = if n > 1 || r.pos < r.prompt { &r.pre } else { &r.prog };
+    let prog = if n > 1 || r.pos < r.prompt { &r.pre[PRE.iter().rposition(|&(c, _)| n <= c as usize).unwrap()] } else { &r.prog };
     unsafe {
         gpu_write(r.params, 0, params.as_ptr() as *const u8, params.len() * 4);
         gpu_run(prog.as_ptr() as *const u32, prog.len());
