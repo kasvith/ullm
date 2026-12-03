@@ -9,25 +9,26 @@ By Kasun Vithanage (kasvith.me); live at ullm.kasvith.me.
 
 ```sh
 bun install
-bun run dev      # http://127.0.0.1:8080 (fixed port); /check runs every reference check
+bun run dev      # http://127.0.0.1:8080 (fixed port)
 bun run check    # oxfmt --check, oxlint, tsc: must be clean before every commit
 bun run fmt      # fix formatting
 bun run build    # dist/: the Cloudflare Worker's static assets, ullm.wasm and sw.js
+bun run check:models [<org>/<repo>] [--quant 8|4]   # every reference check, no browser (Dawn under Bun)
 bun run bench    # speed per model and precision on this Mac's GPU, no browser (Dawn under Bun); not in CI
 ```
 
 `bun run bench [model] [quant] [--profile] [--base old.json]` (check/bench.ts): prefill and decode tok/s, per-kernel ms
 with `--profile`; it writes bench.json (gitignored), so save one as a baseline to compare against.
 
-There is no test runner. Correctness is the `/check` page, which needs a browser with WebGPU and a real GPU (CI can't
-run it):
+There is no test runner. Correctness is check/checks.ts, which needs WebGPU and a real GPU (CI can't run it). Run it at
+16-bit, `--quant 8` and `--quant 4` before every runtime commit:
 
-- `/check/?model=<org>/<repo>`: one model. Its tokenizer, chat template, greedy generation and a long multi-chunk prompt
-  are compared token for token with `check/refs/<org>__<repo>.json`. Then a snapshot is resumed in a worker and must
-  continue exactly. The JSON result lands in `#out`, whose class is `ok` or `bad`.
-- `&quant=8` or `&quant=4`: weights quantized. These are checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5).
-  Random-weight `-tiny` models are skipped there.
-- `/check` with no model runs every ref, one iframe each.
+- Per model: its tokenizer, chat template, greedy generation and a long multi-chunk prompt are compared token for token
+  with `check/refs/<org>__<repo>.json`. Then a snapshot is resumed in a fresh runtime and must continue exactly.
+- Quantized: checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight `-tiny` models are skipped there.
+- `bun run check:models` runs each ref's model in a process of its own, one line each, and exits 1 if any fails.
+- `/check/?model=<org>/<repo>[&quant=8|4]` (dev server) runs the same checks for one model in a browser. The JSON
+  result lands in `#out`, whose class is `ok` or `bad`.
 
 References come from HF transformers (needs uv):
 

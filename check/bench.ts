@@ -1,27 +1,12 @@
-// bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (the `webgpu` package, Chrome's
-// WebGPU engine) under Bun, with the models already in models/hf. Per model and precision: load time; prefill tok/s
-// of the ref's long prompt (~350 tokens) and of ~1500 tokens; decode tok/s after the ref's chat prompt and ~1500 tokens
-// deep (64 tokens each). Best of 3: the GPU is shared, and others only ever slow a run down. Prints a table and writes
-// bench.json; --base <a saved bench.json> adds the change against it. --profile: per-kernel GPU ms (host.ts's
-// profile()) of decode and of prefill's last chunk.
-//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [quant: 0|4|8] [--profile]
+// bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (dawn.ts), with the models
+// already in models/hf. Per model and precision: load time; prefill tok/s of the ref's long prompt (~350 tokens) and of
+// ~1500 tokens; decode tok/s after the ref's chat prompt and ~1500 tokens deep (64 tokens each). Best of 3: the GPU is
+// shared, and others only ever slow a run down. Prints a table and writes bench.json; --base <a saved bench.json> adds
+// the change against it. --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk.
+//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
-import { resolve } from "node:path";
-import { create, globals } from "webgpu";
-
-Object.assign(globalThis, globals);
-Object.defineProperty(navigator, "gpu", { value: create([]) });
-// host.ts fetches the wasm and the model's files: absolute paths read from disk here, a missing file is a 404
-const fetch0 = fetch;
-globalThis.fetch = (async (u: string, init?: RequestInit) => {
-  if (!u.startsWith("/")) return fetch0(u, init);
-  const f = Bun.file(u);
-  return (await f.exists())
-    ? new Response(f, { headers: { "content-length": String(f.size) } })
-    : new Response(null, { status: 404 });
-}) as typeof fetch;
-console.debug = () => {}; // generate()'s "prefill n new tokens"
-const { boot } = await import("../host/host.ts"); // after the globals: it reads GPUBufferUsage on load
+import { local, root } from "./dawn.ts"; // first: before host.ts loads
+import { boot } from "../host/host.ts";
 
 const RUNS: [string, 0 | 4 | 8][] = [
   ["Qwen/Qwen2.5-0.5B-Instruct", 0],
@@ -34,20 +19,15 @@ const RUNS: [string, 0 | 4 | 8][] = [
 ];
 const DEEP = 1500;
 
-const root = resolve(import.meta.dir, ".."),
-  args = process.argv.slice(2),
+const args = process.argv.slice(2),
   profile = args.includes("--profile"),
   bi = args.indexOf("--base"),
   base = bi < 0 ? {} : await Bun.file(args[bi + 1]!).json(),
-  [want, q] = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1));
+  pos = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1)),
+  q = pos.find((a) => /^[048]$/.test(a)),
+  want = pos.find((a) => a !== q);
 let runs = RUNS.filter(([m, b]) => (!want || m.includes(want)) && (q == null || b === +q));
 if (!runs.length && want?.includes("/")) runs = [[want, +(q ?? 0) as 0 | 4 | 8]];
-
-const cargo = Bun.spawnSync(["cargo", "build", "--release", "--target", "wasm32-unknown-unknown"], {
-  cwd: `${root}/runtime`,
-});
-if (!cargo.success) throw new Error(cargo.stderr.toString());
-const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/ullm.wasm`;
 
 const now = () => performance.now(),
   r1 = (x: number) => Math.round(x * 10) / 10;
@@ -60,7 +40,7 @@ for (const [model, quant] of runs) {
   const long: number[] = ref.long.prompt_ids,
     deep = Array.from({ length: DEEP }, (_, i) => long[i % long.length]!);
   let t = now();
-  const llm = await boot({ wasm, model: `${root}/models/hf/${model}`, quant });
+  const llm = await boot({ ...local(model), quant });
   const load = (now() - t) / 1e3;
   // prefill: a fresh context up to its first token; decode: 64 more
   const prefill = async (ids: number[]) => {

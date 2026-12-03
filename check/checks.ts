@@ -1,0 +1,154 @@
+// checks: one model against its reference, check/refs/<org>__<repo>.json (from check/ref.py): tokenizer cases, the
+// prompt's ids, the chat template, greedy generation and a long multi-chunk prompt, token for token. Then a snapshot
+// mid-generation resumes in a fresh runtime, and its tokens must equal one uninterrupted run.
+// quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
+// teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
+// Shared by the /check page (check.ts, in a browser) and bun run check:models (models.ts, on Dawn).
+import { chatTemplate, type Message } from "../host/chat.ts";
+import { boot, type BootOptions, type Runtime } from "../host/host.ts";
+
+type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: string };
+type Ref = {
+  messages: Message[];
+  prompt: string;
+  prompt_ids: number[];
+  toks: [string, number[]][];
+  gen_ids: number[];
+  text: string | null;
+  long?: Gen;
+};
+export type Result = Record<string, any> & { model: string; pass: boolean };
+
+// What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
+// which 4 bits are too few for; Phi-1.5 0.94). A broken one gets near 0.
+const AGREE = { 8: 0.9, 4: 0.5 };
+const DEEP = 1500; // decode speed is also measured this deep into a context
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
+
+/** opts: where boot() finds the model and the wasm; refs: the URL of check/refs */
+export async function check(id: string, quant: 0 | 4 | 8, opts: BootOptions, refs: string): Promise<Result> {
+  const res: Result = { model: id, pass: false };
+  let llm: Runtime | undefined;
+  try {
+    const ref: Ref = await (await fetch(`${refs}/${id.replace("/", "__")}.json`)).json();
+    let t = performance.now();
+    llm = await boot({ ...opts, quant });
+    res.load_s = sec(t);
+    res.tok_fail = ref.toks
+      .filter(([s, ids]) => !same(llm!.tokenize(s), ids))
+      .map(([s, ids]) => ({ s, got: llm!.tokenize(s), want: ids }));
+    res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
+    const rendered = chatTemplate(llm.meta)?.(ref.messages) ?? ref.messages.map((m) => m.content).join(""); // base model: plain text
+    res.template_ok = rendered === ref.prompt;
+    if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
+    if (ref.text != null) {
+      const ids: number[] = [];
+      let text = "",
+        n = 0,
+        first = 0;
+      t = performance.now();
+      for await (const s of llm.generate(ref.prompt, { temp: 0, max: ref.gen_ids.length, ids })) {
+        text += s;
+        if (!n++) first = performance.now();
+      }
+      const end = performance.now();
+      let k = 0;
+      while (k < ids.length && ids[k] === ref.gen_ids[k]) k++;
+      res.gen_match = `${k}/${ref.gen_ids.length}`; // eos is never emitted by generate(), so it can be one short
+      res.gen_ok = quant ? undefined : k === ref.gen_ids.length || (k === ids.length && k === ref.gen_ids.length - 1);
+      res.text = text;
+      if (!res.gen_ok) res.want = ref.text;
+      res.prefill_ms = Math.round(first - t);
+      res.decode_tok_s = +((n - 1) / ((end - first) / 1e3)).toFixed(1);
+    }
+    if (quant && ref.text != null) {
+      // each step adds one reference token, so it's one decode step (KV for the rest is reused); no pick = eos
+      const ended = ref.gen_ids.length < 48; // ref.py's max_new_tokens: shorter means it ended with eos
+      let agree = 0;
+      for (let k = 0; k < ref.gen_ids.length; k++) {
+        const got: number[] = [];
+        for await (const _ of llm.generate([...ref.prompt_ids, ...ref.gen_ids.slice(0, k)], { max: 1, ids: got }));
+        agree += got.length ? +(got[0] === ref.gen_ids[k]) : +(ended && k === ref.gen_ids.length - 1);
+      }
+      res.agree = +(agree / ref.gen_ids.length).toFixed(2);
+      res.agree_ok = res.agree >= AGREE[quant];
+      llm.reset();
+    }
+    if (ref.long && !quant) {
+      // several prefill chunks: later chunks attend to the cache earlier ones wrote
+      const ids: number[] = [];
+      llm.reset();
+      for await (const _ of llm.generate(ref.long.prompt, { temp: 0, max: ref.long.gen_ids.length, ids }));
+      let k = 0;
+      while (k < ids.length && ids[k] === ref.long.gen_ids[k]) k++;
+      res.long_match = `${k}/${ref.long.gen_ids.length}`;
+      res.long_ok =
+        same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) &&
+        (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
+    }
+    if (ref.long) Object.assign(res, await deep(llm, ref.long.prompt_ids));
+    Object.assign(res, await snapshotRoundTrip(llm, ref.prompt, opts));
+    res.pass =
+      !res.tok_fail.length &&
+      res.prompt_ok &&
+      res.template_ok &&
+      res.gen_ok !== false &&
+      res.long_ok !== false &&
+      res.agree_ok !== false &&
+      res.snap_ok;
+  } catch (e) {
+    res.error = String((e as Error).stack ?? e);
+  }
+  llm?.device.destroy();
+  return res;
+}
+
+/** a result as one line */
+export const row = (r: Result, quant: number) =>
+  `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+
+// speed deep into a context: DEEP tokens of the long prompt over and over, then up to 64 greedy ones
+async function deep(llm: Runtime, ids: number[]) {
+  llm.reset();
+  const ctx = Array.from({ length: DEEP }, (_, i) => ids[i % ids.length]!);
+  let n = 0,
+    first = 0;
+  const t = performance.now();
+  for await (const _ of llm.generate(ctx, { max: 64 })) if (!n++) first = performance.now();
+  const end = performance.now();
+  llm.reset();
+  return {
+    deep_prefill_ms: Math.round(first - t),
+    deep_tok_s: +((n - 1) / ((end - first) / 1e3)).toFixed(1),
+    deep_n: n,
+  };
+}
+
+// sampled (so the rng state must carry over too): 8 tokens here, snapshot, the rest in a fresh runtime (its own GPU
+// device, wasm and weights)
+async function snapshotRoundTrip(llm: Runtime, prompt: string, opts: BootOptions) {
+  llm.reset();
+  llm.seed(7);
+  const whole = await run(llm, prompt, 24);
+  llm.reset();
+  llm.seed(7);
+  const head = await run(llm, prompt, 8);
+  let t = performance.now();
+  const snap = await llm.snapshot();
+  const r: Record<string, unknown> = { snap_s: sec(t), snap_mb: +(snap.size / 1e6).toFixed(1) };
+  t = performance.now();
+  const resumed = await boot({ ...opts, snap });
+  r.resume_s = sec(t);
+  const tail = await run(resumed, null, 16);
+  resumed.device.destroy();
+  r.snap_ok = same(head.length < 8 ? head : head.concat(tail), whole); // eos inside the first 8: nothing to resume
+  if (!r.snap_ok) r.snap = { whole, head, tail };
+  return r;
+}
+
+async function run(llm: Runtime, context: string | null, max: number) {
+  const ids: number[] = [];
+  for await (const _ of llm.generate(context, { temp: 0.8, max, ids }));
+  return ids;
+}
