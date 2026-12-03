@@ -572,7 +572,6 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         };
         // q/k norm weights (Qwen3), bound from binding `at` on
         let qk = get(&name("self_attn.q_norm.weight")).map(|qn| (qn, lw("self_attn.k_norm")));
-        let no_qkn = "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }";
         let qkn = |at: usize| match qk {
             Some((qn, _)) => format!(
                 "const QKNORM = true; const EPS = {eps:?};\n{}\n@group(0) @binding({at}) var<storage, read> QN: array<WT>;\n@group(0) @binding({}) var<storage, read> KN: array<WT>;\n\
@@ -581,7 +580,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
                 qn.ty,
                 at + 1
             ),
-            None => no_qkn.into(),
+            None => "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }".into(),
         };
         let qk_bufs: Vec<u32> = qk.iter().flat_map(|(a, b)| [a.buf, b.buf]).collect();
 
@@ -593,7 +592,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
             x
         };
         r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true; const S = {splits}u;\n{}", qkn(6)));
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const S = {splits}u;\n{}", qkn(6)));
         let bg = r.bind(k_attn, &[vec![p, rope_tab, qkv, kc, vc, part], qk_bufs.clone()].concat());
         r.prog.push([bg, nh, 1, splits]);
         r.op(k_merge, &[part, att], nh, 1);
@@ -616,8 +615,10 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
         r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false; const S = 1u;\n{no_qkn}")); // qkprep did the norms
-        r.op_pre(k_attn, &[p, rope_tab, qkvs, kc, vc, atts], nh, c);
+        // 4 tokens per workgroup, sharing each K and V row loaded: attention in the last chunk of a 1500-token prompt
+        // 31 -> 25 ms (Qwen2.5-0.5B q4), 55 -> 34 ms (Llama-3.2-1B q4), M1 Pro; 2 or 8 tokens: slower than 4
+        let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{attn_head} const TQ = 4u;"));
+        r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], nh, c / 4);
         if !ln {
             r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
         }
