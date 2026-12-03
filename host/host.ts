@@ -31,7 +31,7 @@ type Exports = {
   tokenize(): number;
   prompt(): number;
   reset(): void;
-  forward(): number;
+  forward(logits: number): number;
   sample(temp: number, topK: number): number;
   seed(s: number): void;
   out_ptr(): number;
@@ -60,6 +60,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory, staging: GPUBuffer | undefined, pending: Promise<void> | undefined, panic: string | undefined;
+  let lastRun: Uint32Array | undefined, ahead: GPUCommandBuffer | undefined; // the last token's dispatches; the next token's commands
   const bufs: GPUBuffer[] = [], kernels: GPUComputePipeline[] = [], codes: string[] = [], binds: Bind[] = [], regex: Record<string, RegExp> = {};
   const u8 = (p: number, n: number) => new Uint8Array(mem.buffer, p, n);
   const u32 = (p: number, n: number) => new Uint32Array(mem.buffer, p, n);
@@ -112,16 +113,12 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
     gpu_kernel: (p: number, n: number) => mk.kernel(str(p, n)),
     gpu_bind: (k: number, p: number, n: number) => mk.bind(k, [...u32(p, n)]),
     gpu_run: (p: number, n: number) => {
-      const prog = u32(p, n * 4), enc = device.createCommandEncoder(), pass = enc.beginComputePass();
-      let last: GPUComputePipeline | undefined;
-      for (let i = 0; i < n * 4; i += 4) {
-        const [pipe, bg] = binds[prog[i]!]!;
-        if (pipe !== last) pass.setPipeline((last = pipe));
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(prog[i + 1]!, prog[i + 2], prog[i + 3]);
-      }
-      pass.end();
-      device.queue.submit([enc.finish()]);
+      // Every token runs the same dispatches (the token id is in a buffer), so the next token's commands are
+      // encoded right after this submit, while the GPU is busy, and the next call only submits them.
+      const prog = u32(p, n * 4), same = lastRun?.length === prog.length && prog.every((v, i) => v === lastRun![i]);
+      device.queue.submit([same && ahead ? ahead : encode(prog)]);
+      if (!same) lastRun = prog.slice();
+      ahead = encode(lastRun!);
     },
     gpu_read: (b: number, p: number, n: number) => {
       if (!staging || staging.size < n) staging = device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
@@ -134,6 +131,19 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
       });
     },
   };
+
+  function encode(prog: Uint32Array) {
+    const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
+    let last: GPUComputePipeline | undefined;
+    for (let i = 0; i < prog.length; i += 4) {
+      const [pipe, bg] = binds[prog[i]!]!;
+      if (pipe !== last) pass.setPipeline((last = pipe));
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(prog[i + 1]!, prog[i + 2], prog[i + 3]);
+    }
+    pass.end();
+    return enc.finish();
+  }
 
   const wasmBytes = S ? await S.parts[0]!.arrayBuffer() : await (await fetch(wasm)).arrayBuffer();
   const { instance } = await WebAssembly.instantiate(wasmBytes, { host });
@@ -201,7 +211,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
     }
     const d = new TextDecoder();
     for (let i = 0; i < max; i++) {
-      while (!ex.forward());
+      while (!ex.forward(+(temp > 0))); // greedy reads back only the GPU's argmax
       await pending;
       const id = ex.sample(temp, topK);
       if (id < 0) break;
@@ -244,7 +254,38 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
     return new Blob(chunks);
   }
 
-  return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, app: S?.app as any, meta, device };
+  // Dev tool: GPU time of one token, and what each kernel costs in it (the token re-timed without that kernel's
+  // dispatches). Replays the last token's dispatches, which scribbles over activations and that token's KV row:
+  // the context is reset afterwards.
+  async function profile(reps = 20) {
+    if (!lastRun) throw new Error("generate a token first");
+    const prog = Array.from({ length: lastRun.length / 4 }, (_, i) => [...lastRun!.subarray(i * 4, i * 4 + 4)] as [number, number, number, number]);
+    const label = ([bg]: (typeof prog)[number]) => {
+      const code = codes[binds[bg]![2]]!, c = (n: string) => code.match(new RegExp(`const ${n} = (\\w+)`))?.[1]?.replace(/u$/, "");
+      const name = code.match(/^\/\/ (\w+):/m)?.[1] ?? "?";
+      return name === "matvec" ? `matvec ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}` : name;
+    };
+    const time = async (ds: typeof prog) => {
+      const t = performance.now(), e = device.createCommandEncoder(), pass = e.beginComputePass();
+      for (let i = 0; i < reps; i++)
+        for (const [bg, x, y, z] of ds) pass.setPipeline(binds[bg]![0]), pass.setBindGroup(0, binds[bg]![1]), pass.dispatchWorkgroups(x, y, z);
+      pass.end();
+      device.queue.submit([e.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      return (performance.now() - t) / reps;
+    };
+    await time(prog); // clocks up
+    const all = await time(prog), labels = prog.map(label), r2 = (x: number) => Math.round(x * 100) / 100;
+    const kernels = [];
+    for (const l of new Set(labels)) {
+      const without = await time(prog.filter((_, i) => labels[i] !== l));
+      kernels.push({ kernel: l, count: labels.filter((x) => x === l).length, ms_per_token: r2(all - without) });
+    }
+    ex.reset();
+    return { dispatches: prog.length, gpu_ms_per_token: r2(all), kernels: kernels.sort((a, b) => b.ms_per_token - a.ms_per_token) };
+  }
+
+  return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, profile, app: S?.app as any, meta, device };
 }
 
 // model repo -> file table: { name, bytes } (bytes = a whole small file, or just a shard's safetensors header;

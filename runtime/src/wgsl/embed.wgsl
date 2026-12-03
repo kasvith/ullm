@@ -1,4 +1,4 @@
-// x = E[token]. consts: D2 = D/2. prelude: WT, unpack
+// embed: x = E[token]. consts: D2 = D/2. prelude: WT, unpack
 @group(0) @binding(0) var<storage, read> p: array<u32>; // [pos, token]
 @group(0) @binding(1) var<storage, read> E: array<WT>;  // weight pairs [V, D2]
 @group(0) @binding(2) var<storage, read_write> x: array<f32>;

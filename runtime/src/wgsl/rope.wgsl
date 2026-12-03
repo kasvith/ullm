@@ -1,4 +1,4 @@
-// rotate q in place, rotate k into kc[pos], copy v into vc[pos] (HF rotate_half layout).
+// rope: rotate q in place, rotate k into kc[pos], copy v into vc[pos] (HF rotate_half layout).
 // one thread per (head, j<HALF) over NH q heads then NKV k heads. consts: NH, NKV, HD, HALF, KVD
 @group(0) @binding(0) var<storage, read> p: array<u32>;   // [pos, token]
 @group(0) @binding(1) var<storage, read> cs: array<f32>;  // [CTX, HALF, 2] cos,sin

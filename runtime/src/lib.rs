@@ -72,6 +72,17 @@ fn dtype_wgsl(dtype: &str) -> &'static str {
     }
 }
 
+// matvec's 16-byte loads: PER weights per vec4u, dotq(w, i) = w . x[i*PER ..][..PER] (xv(j): vec4 j of x)
+fn dtype_quad(dtype: &str) -> (&'static str, u32) {
+    match dtype {
+        "BF16" => ("const PER = 8u;\nfn bf(w: u32) -> vec2f { return vec2f(bitcast<f32>(w << 16u), bitcast<f32>(w & 0xffff0000u)); }\n\
+                    fn dotq(w: vec4u, i: u32) -> f32 { return dot(vec4f(bf(w.x), bf(w.y)), xv(2u * i)) + dot(vec4f(bf(w.z), bf(w.w)), xv(2u * i + 1u)); }", 8),
+        "F16" => ("const PER = 8u;\nfn dotq(w: vec4u, i: u32) -> f32 { return dot(vec4f(unpack2x16float(w.x), unpack2x16float(w.y)), xv(2u * i)) + dot(vec4f(unpack2x16float(w.z), unpack2x16float(w.w)), xv(2u * i + 1u)); }", 8),
+        "F32" => ("const PER = 4u;\nfn dotq(w: vec4u, i: u32) -> f32 { return dot(bitcast<vec4f>(w), xv(i)); }", 4),
+        d => panic!("weights: dtype {d} not supported"),
+    }
+}
+
 struct Tensor {
     file: u32,
     off: f64,
@@ -83,7 +94,8 @@ struct Tensor {
 #[derive(Clone, Copy)]
 struct W {
     buf: u32,
-    ty: &'static str, // dtype_wgsl prelude
+    ty: &'static str,          // dtype_wgsl prelude
+    quad: (&'static str, u32), // dtype_quad prelude, weights per 16 bytes
 }
 
 struct Rt {
@@ -93,6 +105,8 @@ struct Rt {
     params: u32,         // [pos, token]
     logits_buf: u32,
     logits: Vec<f32>,
+    best_buf: u32, // argmax of the logits, computed on the GPU
+    best: u32,
     hist: Vec<u32>, // tokens of the context; KV is computed for hist[..pos]
     pos: usize,
     ctx: usize,
@@ -116,20 +130,50 @@ impl Rt {
         let bg = unsafe { gpu_bind(k, bufs.as_ptr(), bufs.len()) };
         self.prog.push([bg, x, y, 1]);
     }
-    fn matvec(&mut self, w: W, bias: Option<W>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
-        let mut head = format!("const ROWS = {rows}u; const C2 = {}u; const ADD = {add};\n{}\n", cols / 2, w.ty);
+    // y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = silu(W[r,:]·x) * (up[r,:]·x).
+    // norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of its own to wait for.
+    #[allow(clippy::too_many_arguments)]
+    fn matvec(&mut self, w: W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
+        let (quad, per) = w.quad;
+        assert!(cols % per == 0, "matvec: {cols} columns, not a multiple of {per}");
+        assert!(up.is_none() || bias.is_none(), "matvec: a gate/up pair with a bias");
+        let mut head = format!(
+            "const ROWS = {rows}u; const COLS = {cols}u; const CQ = {}u; const ADD = {add}; const GLU = {}; const NORM = {};\n{}\n{quad}\n",
+            cols / per,
+            up.is_some(),
+            norm.is_some(),
+            w.ty
+        );
         let mut bufs = vec![w.buf, x, y];
+        let mut extra = |head: &mut String, b: W, decl: &str| {
+            assert!(b.ty == w.ty, "matvec: {decl} has another dtype than the weights");
+            *head += &format!("@group(0) @binding({}) var<storage, read> {decl};\n", bufs.len());
+            bufs.push(b.buf);
+        };
+        match up {
+            Some(u) => {
+                extra(&mut head, u, "U: array<vec4u>");
+                head += "fn up(j: u32, i: u32) -> f32 { return dotq(U[j], i); }\nfn act(a: f32) -> f32 { return a / (1.0 + exp(-a)); }\n";
+            }
+            None => head += "fn up(j: u32, i: u32) -> f32 { return 0.0; }\nfn act(a: f32) -> f32 { return a; }\n",
+        }
         match bias {
             Some(b) => {
-                assert!(b.ty == w.ty, "bias dtype differs from weight dtype");
-                head += "@group(0) @binding(3) var<storage, read> B: array<WT>;\n\
-                         fn bias(r: u32) -> f32 { let b = unpack(B[r / 2u]); return select(b.x, b.y, (r & 1u) == 1u); }";
-                bufs.push(b.buf);
+                extra(&mut head, b, "B: array<WT>");
+                head += "fn bias(r: u32) -> f32 { let b = unpack(B[r / 2u]); return select(b.x, b.y, (r & 1u) == 1u); }\n";
             }
-            None => head += "fn bias(r: u32) -> f32 { return 0.0; }",
+            None => head += "fn bias(r: u32) -> f32 { return 0.0; }\n",
+        }
+        match norm {
+            Some((n, eps)) => {
+                extra(&mut head, n, "N: array<WT>");
+                head += &format!("const EPS = {eps:?};\nfn nw(i: u32) -> vec4f {{ return vec4f(unpack(N[2u * i]), unpack(N[2u * i + 1u])); }}\n");
+            }
+            None => head += "const EPS = 0.0;\nfn nw(i: u32) -> vec4f { return vec4f(1.0); }\n",
         }
         let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &head);
-        self.op(k, &bufs, rows.min(65535), rows.div_ceil(65535));
+        let wgs = rows.div_ceil(4);
+        self.op(k, &bufs, wgs.min(65535), wgs.div_ceil(65535));
     }
 }
 
@@ -238,7 +282,7 @@ pub extern "C" fn init(ctx: u32) {
         let t = tensors.get(name)?;
         let g = unsafe { gpu_buf(t.len) };
         unsafe { gpu_upload(g, t.file, t.off, t.len) };
-        Some(W { buf: g, ty: dtype_wgsl(&t.dtype) })
+        Some(W { buf: g, ty: dtype_wgsl(&t.dtype), quad: dtype_quad(&t.dtype) })
     };
     let w = |name: &str| get(name).unwrap_or_else(|| panic!("missing tensor {name}"));
 
@@ -257,6 +301,8 @@ pub extern "C" fn init(ctx: u32) {
         params: buf(8),
         logits_buf: buf(vocab * 4),
         logits: vec![0.0; vocab as usize],
+        best_buf: buf(4),
+        best: 0,
         hist: Vec::new(),
         pos: 0,
         ctx: ctx as usize,
@@ -266,7 +312,7 @@ pub extern "C" fn init(ctx: u32) {
         out: Vec::new(),
     };
 
-    let (x, xn, q, k, v, att, g, u) = (buf(d * 4), buf(d * 4), buf(nh * hd * 4), buf(kvd * 4), buf(kvd * 4), buf(nh * hd * 4), buf(f * 4), buf(f * 4));
+    let (x, xn, q, k, v, att, g) = (buf(d * 4), buf(d * 4), buf(nh * hd * 4), buf(kvd * 4), buf(kvd * 4), buf(nh * hd * 4), buf(f * 4));
     let embed = w(embed_name);
     let p = r.params;
 
@@ -279,7 +325,6 @@ pub extern "C" fn init(ctx: u32) {
         include_str!("wgsl/attn.wgsl"),
         &format!("const CTX = {ctx}u; const HD = {hd}u; const KVD = {kvd}u; const GRP = {}u; const SCALE = {:?};", nh / nkv, 1.0 / (hd as f32).sqrt()),
     );
-    let k_silu = r.kernel(include_str!("wgsl/silu.wgsl"), &format!("const F = {f}u;"));
     let norm = |r: &mut Rt, nw: W, src: u32, dst: u32| {
         let k = r.kernel(include_str!("wgsl/rmsnorm.wgsl"), &format!("{dims}\n{}", nw.ty));
         r.op(k, &[src, nw.buf, dst], 1, 1);
@@ -295,26 +340,27 @@ pub extern "C" fn init(ctx: u32) {
         let lw = |s: &str| w(&format!("model.layers.{l}.{s}.weight"));
         let lb = |s: &str| get(&format!("model.layers.{l}.{s}.bias"));
         let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
-        norm(&mut r, lw("input_layernorm"), x, xn);
-        r.matvec(lw("self_attn.q_proj"), lb("self_attn.q_proj"), xn, q, nh * hd, d, false);
-        r.matvec(lw("self_attn.k_proj"), lb("self_attn.k_proj"), xn, k, kvd, d, false);
-        r.matvec(lw("self_attn.v_proj"), lb("self_attn.v_proj"), xn, v, kvd, d, false);
+        let n_in = Some((lw("input_layernorm"), eps));
+        r.matvec(lw("self_attn.q_proj"), None, lb("self_attn.q_proj"), n_in, x, q, nh * hd, d, false);
+        r.matvec(lw("self_attn.k_proj"), None, lb("self_attn.k_proj"), n_in, x, k, kvd, d, false);
+        r.matvec(lw("self_attn.v_proj"), None, lb("self_attn.v_proj"), n_in, x, v, kvd, d, false);
         if let Some(qn) = get(&format!("model.layers.{l}.self_attn.q_norm.weight")) {
             headnorm(&mut r, qn, q, nh);
             headnorm(&mut r, lw("self_attn.k_norm"), k, nkv);
         }
         r.op(k_rope, &[p, rope_tab, q, k, v, kc, vc], ((nh + nkv) * half).div_ceil(64), 1);
         r.op(k_attn, &[p, q, kc, vc, att], nh, 1);
-        r.matvec(lw("self_attn.o_proj"), lb("self_attn.o_proj"), att, x, d, nh * hd, true);
-        norm(&mut r, lw("post_attention_layernorm"), x, xn);
-        r.matvec(lw("mlp.gate_proj"), None, xn, g, f, d, false);
-        r.matvec(lw("mlp.up_proj"), None, xn, u, f, d, false);
-        r.op(k_silu, &[g, u], f.div_ceil(64), 1);
-        r.matvec(lw("mlp.down_proj"), None, g, x, d, f, true);
+        r.matvec(lw("self_attn.o_proj"), None, lb("self_attn.o_proj"), None, att, x, d, nh * hd, true);
+        let n_post = Some((lw("post_attention_layernorm"), eps));
+        r.matvec(lw("mlp.gate_proj"), Some(lw("mlp.up_proj")), None, n_post, x, g, f, d, false);
+        r.matvec(lw("mlp.down_proj"), None, None, None, g, x, d, f, true);
     }
     norm(&mut r, w("model.norm.weight"), x, xn);
     let head = if head_name == embed_name { embed } else { w(head_name) };
-    r.matvec(head, None, xn, r.logits_buf, vocab, d, false);
+    r.matvec(head, None, None, None, xn, r.logits_buf, vocab, d, false); // final norm stays a dispatch: lm_head has ~40k workgroups
+    assert!(vocab >= 256, "vocab under 256");
+    let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const V = {vocab}u;"));
+    r.op(k_argmax, &[r.logits_buf, r.best_buf], 1, 1);
 
     log(&format!(
         "unllm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} | {} kernels, {} dispatches/token",
@@ -372,7 +418,7 @@ pub extern "C" fn reset() {
 /// Run the next unprocessed token. Returns 1 when that was the last one and logits were requested:
 /// host awaits the readback, then calls sample().
 #[unsafe(no_mangle)]
-pub extern "C" fn forward() -> i32 {
+pub extern "C" fn forward(logits: u32) -> i32 {
     let r = rt();
     if r.pos >= r.hist.len() {
         return 1;
@@ -385,7 +431,10 @@ pub extern "C" fn forward() -> i32 {
     if r.pos < r.hist.len() {
         return 0;
     }
-    unsafe { gpu_read(r.logits_buf, r.logits.as_mut_ptr() as *mut u8, r.logits.len() * 4) };
+    match logits {
+        0 => unsafe { gpu_read(r.best_buf, &raw mut r.best as *mut u8, 4) }, // greedy: the GPU's argmax is all sample() needs
+        _ => unsafe { gpu_read(r.logits_buf, r.logits.as_mut_ptr() as *mut u8, r.logits.len() * 4) },
+    }
     1
 }
 
@@ -395,7 +444,7 @@ pub extern "C" fn sample(temp: f32, top_k: u32) -> i32 {
     let r = rt();
     let lg = &r.logits;
     let id = if temp <= 0.0 {
-        (0..lg.len()).max_by(|&a, &b| lg[a].total_cmp(&lg[b])).unwrap()
+        r.best as usize
     } else {
         let mut ix: Vec<usize> = (0..lg.len()).collect();
         let k = (top_k as usize).clamp(1, ix.len());

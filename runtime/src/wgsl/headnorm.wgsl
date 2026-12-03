@@ -1,4 +1,4 @@
-// per-head RMSNorm in place (Qwen3 q_norm / k_norm). one workgroup per head. consts: HD, EPS. prelude: WT, unpack
+// headnorm: per-head RMSNorm in place (Qwen3 q_norm / k_norm). one workgroup per head. consts: HD, EPS. prelude: WT, unpack
 @group(0) @binding(0) var<storage, read_write> x: array<f32>;
 @group(0) @binding(1) var<storage, read> w: array<WT>; // weight pairs [HD/2], shared by all heads
 var<workgroup> red: array<f32, 64>;
