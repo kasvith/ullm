@@ -1,5 +1,16 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal, Square } from "lucide-react";
+import {
+  ArrowUp,
+  Command,
+  CornerDownLeft,
+  Download,
+  Ellipsis,
+  FolderOpen,
+  Globe,
+  SlidersHorizontal,
+  Square,
+  SquarePen,
+} from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, NoWebGPU, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
@@ -45,6 +56,7 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
   return ok(v) ? v : d;
 };
 const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+const ACTION = "h-10 gap-2 rounded-[9px] pr-4 pl-3 text-xs hover:bg-secondary [&_svg]:size-[18px]"; // New chat, Save, Resume
 const KBD = "h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70"; // on the light Send button
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
@@ -273,8 +285,9 @@ export function App() {
         title="Start a new conversation with this model"
         disabled={!turns.length}
         onClick={newChat}
-        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+        className={ACTION}
       >
+        <SquarePen />
         New chat
       </Button>
       <Button
@@ -282,8 +295,9 @@ export function App() {
         title="Save this conversation, and what the model remembers of it, to a small file"
         disabled={busy || !llm}
         onClick={save}
-        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+        className={ACTION}
       >
+        <Download />
         Save
       </Button>
       <Button
@@ -291,8 +305,9 @@ export function App() {
         title="Open a saved .ullm file"
         disabled={busy && !failed}
         onClick={() => file.current?.click()}
-        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+        className={ACTION}
       >
+        <FolderOpen />
         Resume
       </Button>
     </>
@@ -379,7 +394,10 @@ export function App() {
                 sideOffset={8}
                 className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
               >
-                <div className="grid grid-cols-3 gap-2">{actions}</div>
+                {/* three across: each icon over its label */}
+                <div className="grid grid-cols-3 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
+                  {actions}
+                </div>
                 <Weights model={model} quant={quant} disabled={busy && !failed} />
                 <Credits className="-my-2" />
               </PopoverContent>
