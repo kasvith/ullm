@@ -3,9 +3,8 @@
   "private": true,
   "scripts": {
     "dev": "bun --bun vite",
-    "build": "bun --bun vite build",
+    "build": "[ -n \"$WORKERS_CI\" ] && ! command -v cargo >/dev/null && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown; PATH=\"$HOME/.cargo/bin:$PATH\" bun --bun vite build",
     "deploy": "bun run build && wrangler deploy",
-    "cf:build": "command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown; PATH=\"$HOME/.cargo/bin:$PATH\" bun run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

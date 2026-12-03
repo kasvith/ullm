@@ -27,8 +27,8 @@ bun run deploy     # build, then wrangler deploy to ullm.kasvith.me
 bun run typecheck
 ```
 
-Cloudflare Workers Builds (Worker `ullm`): build command `bun run cf:build` (installs Rust if the image has none),
-deploy command `npx wrangler deploy`.
+Cloudflare Workers Builds (Worker `ullm`): the default `bun run build` and `npx wrangler deploy`; the build installs
+Rust there (`WORKERS_CI` set, no `cargo`).
 
 Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 
