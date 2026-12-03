@@ -80,7 +80,8 @@ export function App() {
   const log = useRef<HTMLElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
     file = useRef<HTMLInputElement>(null),
-    stop = useRef(false); // Stop (or Esc) while a reply is written: it ends after the token in flight
+    stop = useRef(false), // Stop (or Esc) while a reply is written: it ends after the token in flight
+    fresh = useRef(false); // New chat while a reply is written: it stops, then the conversation goes
 
   // Prompt = the model's own chat template over the whole conversation; the runtime reuses KV for the shared prefix.
   const template = useMemo(() => llm && chatTemplate(llm.meta), [llm]);
@@ -207,8 +208,19 @@ export function App() {
       setDraft(msg);
       setStatus({ text: (err as Error).message, bad: true });
     }
+    if (fresh.current) {
+      fresh.current = false;
+      setTurns([]);
+    }
     setReply(null);
     setBusy(false);
+  }
+
+  // start over, the model as it is: the next prompt shares little with the old one, so its prefill re-syncs the KV
+  function newChat() {
+    if (writing) return void (stop.current = fresh.current = true);
+    setTurns([]);
+    if (status.bad) setStatus({ text: "" });
   }
 
   async function save() {
@@ -249,6 +261,15 @@ export function App() {
 
   const actions = (
     <>
+      <Button
+        variant="outline"
+        title="Start a new conversation with this model"
+        disabled={!turns.length}
+        onClick={newChat}
+        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+      >
+        New chat
+      </Button>
       <Button
         variant="outline"
         title="Save this conversation, and what the model remembers of it, to a small file"
@@ -335,12 +356,12 @@ export function App() {
             </div>
             <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
             <Credits className="-my-2 narrow:hidden" />
-            {/* phones: the rest of the panel, and Save / Resume, behind one button in the header */}
+            {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
             <Popover>
               <PopoverTrigger asChild>
                 <Button
                   variant="ghost"
-                  aria-label="Save, resume, weights"
+                  aria-label="New chat, save, resume, weights"
                   className="hidden size-12 flex-none rounded-xl bg-card/75 backdrop-blur-md hover:bg-secondary narrow:flex dark:hover:bg-secondary"
                 >
                   <Ellipsis className="size-5" />
@@ -351,7 +372,7 @@ export function App() {
                 sideOffset={8}
                 className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
               >
-                <div className="grid grid-cols-2 gap-2">{actions}</div>
+                <div className="grid grid-cols-3 gap-2">{actions}</div>
                 <Weights model={model} quant={quant} disabled={busy && !failed} />
                 <Credits className="-my-2" />
               </PopoverContent>
@@ -361,7 +382,7 @@ export function App() {
       </aside>
 
       <div className="relative flex min-h-0 min-w-0 flex-1">
-        {/* one scroller for the whole column, so its scrollbar runs full height: Save / Resume stick to its top and the
+        {/* one scroller for the whole column, so its scrollbar runs full height: the actions stick to its top and the
           composer to its bottom, each over a fade, and the conversation passes under them */}
         <main
           ref={log}
