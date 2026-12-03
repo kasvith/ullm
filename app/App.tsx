@@ -48,6 +48,8 @@ const QUANT_NOTES: Record<Quant, string> = {
 };
 // a reply's settings: how varied (temperature), and how long at most
 const LENGTHS = [128, 256, 512, 1024, 2048];
+const TEMP = 0,
+  MAX = 256; // the defaults
 const tempNote = (t: number) =>
   t === 0
     ? "Always the likeliest next word: the same question gets the same reply."
@@ -95,8 +97,8 @@ export function App() {
   const [load, setLoad] = useState<Load | null>({ got: 0, total: 0, resuming: false }); // null when idle
   const [status, setStatus] = useState<Status>({ text: "" }); // the panel's speed line shows it; an error gets a line under the composer
   const [draft, setDraft] = useState("");
-  const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, 0));
-  const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), 256));
+  const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, TEMP));
+  const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), MAX));
   const [system, setSystem] = useState(() => localStorage.getItem("ullm.system") ?? "");
   const log = useRef<HTMLElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
@@ -363,6 +365,7 @@ export function App() {
             <ModelPicker
               model={model}
               quant={quant}
+              onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
               sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
             />
             <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">

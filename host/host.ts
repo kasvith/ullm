@@ -485,14 +485,14 @@ async function cached(url: string) {
   return new Response(a, { headers: r.headers });
 }
 
-/** Models whose files are all in the browser's cache: they load without a download. */
+/** Models whose files are all in the browser's cache, at some commit: they load without a download. */
 export async function cachedModels() {
   if (!self.caches) return [];
   const c = await caches.open(CACHE),
     out: { id: string; gb: number; config: Record<string, any> }[] = [];
   for (const { url } of await c.keys()) {
-    const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/main\/config\.json$/);
-    if (!m) continue;
+    const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/[^/]+\/config\.json$/);
+    if (!m || out.some((o) => o.id === m[1])) continue;
     const base = url.slice(0, -"/config.json".length),
       index = await c.match(`${base}/model.safetensors.index.json`);
     const shards = index
@@ -507,6 +507,35 @@ export async function cachedModels() {
       });
   }
   return out;
+}
+
+// a cache key's model: https://huggingface.co/<id>/resolve/<commit>/<file>
+const repoOf = (url: string) => url.match(/^https:\/\/huggingface\.co\/(.+?)\/resolve\//)?.[1];
+
+/** What the browser's cache holds per model, in bytes: every file of every commit, finished downloads or not. */
+export async function cachedBytes() {
+  if (!self.caches || !(await caches.has(CACHE))) return []; // (open() would make it)
+  const c = await caches.open(CACHE),
+    bytes: Record<string, number> = {};
+  for (const k of await c.keys()) {
+    const id = repoOf(k.url),
+      r = id && (await c.match(k));
+    if (r) bytes[id!] = (bytes[id!] ?? 0) + +(r.headers.get("content-length") ?? 0);
+  }
+  return Object.entries(bytes).map(([id, n]) => ({ id, bytes: n }));
+}
+
+/** Drop a model's files from the browser's cache. No id: every model, and any other cache of ullm's but the app's own
+ * (the service worker's ullm-app-*, which lets the app open offline). A model already on a GPU keeps working. */
+export async function uncache(id?: string) {
+  if (!self.caches) return;
+  if (!id) {
+    for (const k of await caches.keys())
+      if (k.startsWith("ullm-") && !k.startsWith("ullm-app-")) await caches.delete(k);
+    return;
+  }
+  const c = await caches.open(CACHE);
+  for (const k of await c.keys()) if (repoOf(k.url) === id) await c.delete(k);
 }
 
 // model repo -> file table: { name, bytes } (bytes = a whole small file, or just a shard's safetensors header;
