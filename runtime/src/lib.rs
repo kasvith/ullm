@@ -146,6 +146,7 @@ struct Rt {
     best_buf: u32, // argmax of the logits, computed on the GPU
     best: u32,
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
+    act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
     kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f32
     kvd: usize,
     hist: Vec<u32>, // tokens of the context; KV is computed for hist[..pos]
@@ -162,10 +163,11 @@ const CHUNK: u32 = 128; // prefill: prompt tokens per run
 // The head matvec and matmul share: shapes, flags, and the optional gate/up, bias and norm bindings (from binding
 // `at` on: returns their buffers).
 #[allow(clippy::too_many_arguments)]
-fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: u32, cols: u32, add: bool, at: usize) -> (String, Vec<u32>) {
+fn mv_head(w: &W, up: Option<W>, act: &str, bias: Option<W>, norm: Option<(W, f32)>, rows: u32, cols: u32, add: bool, at: usize) -> (String, Vec<u32>) {
     let Quad { per, unq, scale, .. } = w.quad;
     assert!(cols % per == 0, "matvec: {cols} columns, not a multiple of {per}");
     assert!(up.is_none() || bias.is_none(), "matvec: a gate/up pair with a bias");
+    assert!(up.is_none() || !act.is_empty(), "matvec: a gate/up pair without an activation");
     assert!(w.groups == 0 || w.groups == rows * cols / per, "matvec: {rows}x{cols}, but {} groups", w.groups);
     let mut head = format!(
         "const ROWS = {rows}u; const COLS = {cols}u; const CQ = {}u; const QOFF = {}u; const ADD = {add}; const GLU = {}; const NORM = {};\n{}\n{unq}\nfn sw(k: u32) -> f32 {{ return {}; }}\n",
@@ -176,6 +178,7 @@ fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: 
         w.ty,
         scale.replace("B[", "W[")
     );
+    head += &format!("fn act(a: f32) -> f32 {{ {} }}\n", if act.is_empty() { "return a;" } else { act });
     let mut bufs = vec![];
     let mut extra = |head: &mut String, b: W, decl: &str| {
         assert!(b.ty == w.ty, "matvec: {decl} has another dtype than the weights");
@@ -187,11 +190,11 @@ fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: 
             assert!(u.quad.per == per && u.groups == w.groups, "matvec: gate and up stored differently");
             extra(&mut head, u, "U: array<vec4u>");
             head += &format!(
-                "fn uw(i: u32) -> vec4u {{ return U[i]; }}\nfn su(k: u32) -> f32 {{ return {}; }}\nfn act(a: f32) -> f32 {{ return a / (1.0 + exp(-a)); }}\n",
+                "fn uw(i: u32) -> vec4u {{ return U[i]; }}\nfn su(k: u32) -> f32 {{ return {}; }}\n",
                 u.quad.scale.replace("B[", "U[")
             );
         }
-        None => head += "fn uw(i: u32) -> vec4u { return vec4u(0u); }\nfn su(k: u32) -> f32 { return 1.0; }\nfn act(a: f32) -> f32 { return a; }\n",
+        None => head += "fn uw(i: u32) -> vec4u { return vec4u(0u); }\nfn su(k: u32) -> f32 { return 1.0; }\n",
     }
     match bias {
         Some(b) => {
@@ -233,11 +236,12 @@ impl Rt {
         let bg = self.bind(k, bufs);
         self.pre.push([bg, x, y, 1]);
     }
-    // decode: y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = silu(W[r,:]·x) * (up[r,:]·x).
-    // norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of its own to wait for.
+    // decode: y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = act(W[r,:]·x) * (up[r,:]·x); else act: y[r] =
+    // act(W[r,:]·x + bias[r]). norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of
+    // its own to wait for.
     #[allow(clippy::too_many_arguments)]
-    fn matvec(&mut self, w: W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
-        let (head, extra) = mv_head(&w, up, bias, norm, rows, cols, add, 3);
+    fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
+        let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
         // lanes per row: enough for the row's chunks (up to 64); rows per thread: 4, fewer if that leaves few workgroups
         // Lanes per row, rows per thread: measured on Llama-3.2-1B, M1 Pro (q4/q8/bf16 alike): 16 lanes, 2 rows beat
         // 64 or 32 lanes and 1 or 4 rows (4: slower by half, the row arrays spill). 1 row if 2 leave few workgroups.
@@ -254,8 +258,8 @@ impl Rt {
     }
     // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows])
     #[allow(clippy::too_many_arguments)]
-    fn matmul(&mut self, w: W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
-        let (head, extra) = mv_head(&w, up, bias, norm, rows, cols, add, 4);
+    fn matmul(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
+        let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 4);
         let k = self.kernel(include_str!("wgsl/matmul.wgsl"), &format!("{head}const US = {}u;", if up.is_some() { 2048 } else { 1 }));
         self.op_pre(k, &[vec![self.params, w.buf, x, y], extra].concat(), rows.div_ceil(64), CHUNK / 32);
     }
@@ -267,19 +271,36 @@ fn rt() -> &'static mut Rt {
     unsafe { (*(&raw mut RT)).as_mut().expect("init() first") }
 }
 
-// cos/sin per (pos, j < hd/2), f64 on the CPU (WGSL sin/cos are only accurate near [-pi, pi]).
-// RoPE variants only change the frequencies, so they all live here.
-fn rope_table(cfg: &J, hd: u32, ctx: u32) -> Vec<f32> {
+// the RoPE scaling parameters (rope_parameters in newer transformers configs), their type, and the original context
+// length they extend
+fn rope_scaling(cfg: &J) -> (&J, &str, Option<f64>) {
+    let rs = if cfg.get("rope_scaling").is_null() { cfg.get("rope_parameters") } else { cfg.get("rope_scaling") };
+    let kind = [rs.get("rope_type"), rs.get("type")].into_iter().find(|j| !j.is_null()).map_or("default", |j| j.str());
+    let orig = [cfg.get("original_max_position_embeddings"), rs.get("original_max_position_embeddings")].into_iter().find(|j| !j.is_null());
+    (rs, kind, orig.map(|j| j.num()))
+}
+
+// cos/sin per (pos, j < rd/2), f64 on the CPU (WGSL sin/cos are only accurate near [-pi, pi]). rd: the rotary dims
+// (head_dim, or its first partial_rotary_factor of it). RoPE variants only change the frequencies and (longrope) the
+// scale of cos and sin, so they all live here.
+fn rope_table(cfg: &J, rd: u32, ctx: u32) -> Vec<f32> {
     let rp = cfg.get("rope_parameters"); // newer transformers configs
     let theta = [cfg.get("rope_theta"), rp.get("rope_theta")].iter().find(|j| !j.is_null()).map_or(10000.0, |j| j.num());
-    let rs = if cfg.get("rope_scaling").is_null() { rp } else { cfg.get("rope_scaling") };
-    let kind = [rs.get("rope_type"), rs.get("type")].iter().find(|j| !j.is_null()).map_or("default", |j| j.str());
-    let pf = cfg.get("partial_rotary_factor");
-    assert!(pf.is_null() || pf.num() == 1.0, "rope: partial_rotary_factor not supported");
+    let (rs, kind, orig) = rope_scaling(cfg);
+    // longrope (Phi-3): short factors while the sequence fits the original context (init caps ctx there), and a scale
+    // on cos and sin, sqrt(1 + ln(scale) / ln(original ctx)) unless given
+    let mscale = match (kind, rs.get("attention_factor")) {
+        ("longrope", J::Num(a)) => *a,
+        ("longrope", _) => {
+            let (o, s) = (orig.expect("longrope without original_max_position_embeddings"), cfg.get("max_position_embeddings").num());
+            if s <= o { 1.0 } else { (1.0 + (s / o).ln() / o.ln()).sqrt() }
+        }
+        _ => 1.0,
+    };
 
-    let inv: Vec<f64> = (0..hd / 2)
+    let inv: Vec<f64> = (0..rd / 2)
         .map(|j| {
-            let f = theta.powf(-2.0 * j as f64 / hd as f64);
+            let f = theta.powf(-2.0 * j as f64 / rd as f64);
             match kind {
                 "default" => f,
                 "linear" => f / rs.get("factor").num(),
@@ -296,15 +317,16 @@ fn rope_table(cfg: &J, hd: u32, ctx: u32) -> Vec<f32> {
                         (1.0 - s) * f / factor + s * f
                     }
                 }
+                "longrope" => f / rs.get("short_factor").arr()[j as usize].num(),
                 k => panic!("rope: type {k} not supported"),
             }
         })
         .collect();
-    let mut cs = Vec::with_capacity((ctx * hd) as usize);
+    let mut cs = Vec::with_capacity((ctx * rd) as usize);
     for pos in 0..ctx {
         for f in &inv {
             let a = pos as f64 * f;
-            cs.extend([a.cos() as f32, a.sin() as f32]);
+            cs.extend([(a.cos() * mscale) as f32, (a.sin() * mscale) as f32]);
         }
     }
     cs
@@ -316,18 +338,42 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
 
     let cfg = read_json("config.json").expect("config.json missing");
     let mt = cfg.get("model_type").str();
-    assert!(matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3"), "model_type {mt} not supported yet");
-    let act = cfg.get("hidden_act");
-    assert!(act.is_null() || act.str() == "silu", "hidden_act {} not supported", act.str());
+    assert!(matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "phi"), "model_type {mt} not supported yet");
+    // Phi-1/1.5/2: LayerNorm with a bias, and attention and MLP side by side on the same normed x (fc1 -> act -> fc2,
+    // with biases). The rest: RMSNorm, attention then a SwiGLU MLP (gate, up, down).
+    let ln = mt == "phi";
+    let act = match cfg.get("hidden_act") {
+        J::Null => "silu",
+        a => a.str(),
+    };
+    let act = match act {
+        "silu" => "return a / (1.0 + exp(-a));",
+        // 0.5 a (1 + tanh(u)) = a sigmoid(2u): no tanh to overflow
+        "gelu_new" | "gelu_pytorch_tanh" => "return a / (1.0 + exp(-1.5957691216057308 * (a + 0.044715 * a * a * a)));",
+        a => panic!("hidden_act {a} not supported"),
+    };
     let n = |k: &str| cfg.get(k).num() as u32;
-    let (d, layers, nh, nkv, f) = (n("hidden_size"), n("num_hidden_layers"), n("num_attention_heads"), n("num_key_value_heads"), n("intermediate_size"));
+    let (d, layers, nh, f) = (n("hidden_size"), n("num_hidden_layers"), n("num_attention_heads"), n("intermediate_size"));
+    let nkv = if cfg.get("num_key_value_heads").is_null() { nh } else { n("num_key_value_heads") };
     let hd = if cfg.get("head_dim").is_null() { d / nh } else { n("head_dim") };
-    let (half, kvd) = (hd / 2, nkv * hd);
-    let eps = cfg.get("rms_norm_eps").num() as f32;
-    let ctx = match cfg.get("max_position_embeddings") {
+    let pf = [cfg.get("partial_rotary_factor"), rope_scaling(&cfg).0.get("partial_rotary_factor")].into_iter().find(|j| !j.is_null()).unwrap_or(&J::Null);
+    let rd = if pf.is_null() { hd } else { (hd as f64 * pf.num()).round() as u32 }; // rotary dims: the first rd of a head
+    let (half, kvd) = (rd / 2, nkv * hd);
+    let eps = cfg.get(if ln { "layer_norm_eps" } else { "rms_norm_eps" }).num() as f32;
+    let mut ctx = match cfg.get("max_position_embeddings") {
         J::Num(m) => ctx.min(*m as u32),
         _ => ctx,
     };
+    // ponytail: ctx capped where attention would need more: at a sliding window (Phi-3-mini-4k: 2047), and for
+    // longrope at the original context (past it HF switches the whole sequence to the long factors)
+    if let J::Num(w) = cfg.get("sliding_window")
+        && !matches!(cfg.get("use_sliding_window"), J::Bool(false))
+    {
+        ctx = ctx.min(*w as u32);
+    }
+    if let (_, "longrope", Some(o)) = rope_scaling(&cfg) {
+        ctx = ctx.min(o as u32);
+    }
 
     let mut eos = Vec::new();
     for c in [Some(&cfg), read_json("generation_config.json").as_ref()].into_iter().flatten() {
@@ -338,7 +384,20 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         }
     }
 
-    let tok = tok::Tok::new(&read_json("tokenizer.json").expect("tokenizer.json missing"), read_json("tokenizer_config.json").as_ref());
+    // transformers takes Phi-3's tokenizer.json as it is, not as the class tokenizer_config names (no legacy rebuild)
+    let tcfg = if mt == "phi3" { None } else { read_json("tokenizer_config.json") };
+    let tok = tok::Tok::new(&read_json("tokenizer.json").expect("tokenizer.json missing"), tcfg.as_ref());
+    // no eos in the configs (Phi-1.5): the tokenizer's, so a reply still ends
+    if eos.is_empty()
+        && let Some(c) = read_json("tokenizer_config.json")
+    {
+        let e = match c.get("eos_token") {
+            J::Str(s) => s.as_str(),
+            J::Obj(_) => c.get("eos_token").get("content").str(),
+            _ => "",
+        };
+        eos.extend(tok.id(e));
+    }
 
     // safetensors shards: u64 header len, JSON header, raw tensor bytes
     let shards: Vec<String> = match read_json("model.safetensors.index.json") {
@@ -350,7 +409,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         }
         None => vec!["model.safetensors".into()],
     };
-    let mut tensors = HashMap::new();
+    let mut tensors: HashMap<String, Tensor> = HashMap::new();
     for s in &shards {
         let fid = file(s).unwrap_or_else(|| panic!("{s} missing"));
         let hlen = u64::from_le_bytes(read(fid, 0.0, 8).try_into().unwrap()) as f64;
@@ -360,6 +419,20 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
             let shape = t.get("shape").arr().iter().map(|x| x.num() as u32).collect();
             let t = Tensor { file: fid, off: 8.0 + hlen + o[0].num(), len: o[1].num() - o[0].num(), dtype: t.get("dtype").str().into(), shape };
             tensors.insert(name.clone(), t);
+        }
+    }
+    // fused projections (Phi-3): split by rows into the separate tensors the rest expects
+    let fused: Vec<String> = tensors.keys().filter(|k| k.contains("qkv_proj.") || k.contains("gate_up_proj.")).cloned().collect();
+    for name in fused {
+        let t = tensors.remove(&name).unwrap();
+        let parts = if name.contains("qkv_proj.") { vec![("qkv_proj", "q_proj", nh * hd), ("qkv_proj", "k_proj", kvd), ("qkv_proj", "v_proj", kvd)] } else { vec![("gate_up_proj", "gate_proj", f), ("gate_up_proj", "up_proj", f)] };
+        assert!(parts.iter().map(|p| p.2).sum::<u32>() == t.shape[0], "{name}: {} rows", t.shape[0]);
+        let row = t.len / t.shape[0] as f64;
+        let mut off = t.off;
+        for (from, to, rows) in parts {
+            let shape = [&[rows][..], &t.shape[1..]].concat();
+            tensors.insert(name.replace(from, to), Tensor { file: t.file, off, len: rows as f64 * row, dtype: t.dtype.clone(), shape });
+            off += rows as f64 * row;
         }
     }
     // bits (4 or 8; 0: as the files have them): matrices are stored quantized, converted on the GPU as they stream in
@@ -407,7 +480,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
     let head_name = if tensors.contains_key("lm_head.weight") { "lm_head.weight" } else { embed_name };
     let vocab = tensors[head_name].shape[0];
 
-    let cs = rope_table(&cfg, hd, ctx);
+    let cs = rope_table(&cfg, rd, ctx);
     let rope_tab = buf(cs.len() as u32 * 4);
     unsafe { gpu_write(rope_tab, 0, cs.as_ptr() as *const u8, cs.len() * 4) };
 
@@ -422,6 +495,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         best_buf: buf(4),
         best: 0,
         sg,
+        act,
         kv: Vec::new(),
         kvd: kvd as usize,
         hist: Vec::new(),
@@ -437,6 +511,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
     let (x, xn, qkv, att, g) = (buf(d * 4), buf(d * 4), buf(qkv_rows * 4), buf(nh * hd * 4), buf(f * 4));
     let c = CHUNK; // prefill's activations: a row per token
     let (xs, qkvs, atts, gs) = (buf(c * d * 4), buf(c * qkv_rows * 4), buf(c * nh * hd * 4), buf(c * f * 4));
+    let xns = if ln { buf(c * d * 4) } else { 0 }; // prefill's normed x (LayerNorm models)
     let embed = mat(embed_name, eb);
     let p = r.params;
 
@@ -447,9 +522,15 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         nh / nkv,
         1.0 / (hd as f32).sqrt()
     );
-    let norm = |r: &mut Rt, nw: W, src: u32, dst: u32| {
-        let k = r.kernel(include_str!("wgsl/rmsnorm.wgsl"), &format!("{dims}\n{}", nw.ty));
-        r.op(k, &[src, nw.buf, dst], 1, 1);
+    // RMSNorm, or LayerNorm with bias nb, of x's one row (decode) or each row of a chunk (pre)
+    let norm = |r: &mut Rt, nw: W, nb: Option<W>, src: u32, dst: u32, pre: bool| {
+        let lnh = match nb {
+            Some(_) => "const LN = true;\n@group(0) @binding(3) var<storage, read> nbw: array<WT>;\nfn nb(i: u32) -> vec2f { return unpack(nbw[i]); }",
+            None => "const LN = false;\nfn nb(i: u32) -> vec2f { return vec2f(0.0); }",
+        };
+        let k = r.kernel(include_str!("wgsl/rmsnorm.wgsl"), &format!("{dims}\n{}\n{lnh}", nw.ty));
+        let bufs = [&[src, nw.buf, dst][..], nb.map(|b| b.buf).as_slice()].concat();
+        if pre { r.op_pre(k, &bufs, c, 1) } else { r.op(k, &bufs, 1, 1) }
     };
 
     let k_embed = r.kernel(
@@ -466,9 +547,17 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
         r.kv.extend([kc, vc]);
         let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
-        let (qkv_w, qkv_b, n_in) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0), Some((lw("input_layernorm"), eps)));
-        let (o_w, o_b, n_post) = (lm("self_attn.o_proj"), lb("self_attn.o_proj"), Some((lw("post_attention_layernorm"), eps)));
-        let (gate, up, down) = (lm("mlp.gate_proj"), lm("mlp.up_proj"), lm("mlp.down_proj"));
+        let (qkv_w, qkv_b) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0));
+        // RMSNorms are fused into the matvecs; a LayerNorm is a dispatch of its own, into xn (xns), that both branches read
+        let ln_in = ln.then(|| (lw("input_layernorm"), lb("input_layernorm")));
+        let (n_in, n_post) = if ln { (None, None) } else { (Some((lw("input_layernorm"), eps)), Some((lw("post_attention_layernorm"), eps))) };
+        let o = if ln { "self_attn.dense" } else { "self_attn.o_proj" };
+        let (o_w, o_b) = (lm(o), lb(o));
+        // MLP: m1 (gate, with up; or fc1, with a bias) -> act -> m2 (down; or fc2, with a bias)
+        let (m1, up, m1_b, m2, m2_b) = match ln {
+            true => (lm("mlp.fc1"), None, lb("mlp.fc1"), lm("mlp.fc2"), lb("mlp.fc2")),
+            false => (lm("mlp.gate_proj"), Some(lm("mlp.up_proj")), None, lm("mlp.down_proj"), None),
+        };
         // q/k norm weights (Qwen3), bound from binding `at` on
         let qk = get(&name("self_attn.q_norm.weight")).map(|qn| (qn, lw("self_attn.k_norm")));
         let no_qkn = "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }";
@@ -484,30 +573,54 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         };
         let qk_bufs: Vec<u32> = qk.iter().flat_map(|(a, b)| [a.buf, b.buf]).collect();
 
-        // decode
-        r.matvec(qkv_w, None, qkv_b, n_in, x, qkv, qkv_rows, d, false);
+        // decode. Phi: fc1 reads xn before o_proj adds to x, so both branches see the same x
+        let src = if let Some((nw, nb)) = ln_in {
+            norm(&mut r, nw, nb, x, xn, false);
+            xn
+        } else {
+            x
+        };
+        r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
         let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true;\n{}", qkn(6)));
         r.op(k_attn, &[vec![p, rope_tab, qkv, kc, vc, att], qk_bufs.clone()].concat(), nh, 1);
-        r.matvec(o_w, None, o_b, None, att, x, d, nh * hd, true);
-        r.matvec(gate, Some(up), None, n_post, x, g, f, d, false);
-        r.matvec(down, None, None, None, g, x, d, f, true);
+        if !ln {
+            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
+        }
+        r.matvec(m1, up, true, m1_b, n_post, src, g, f, d, false);
+        if ln {
+            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
+        }
+        r.matvec(m2, None, false, m2_b, None, g, x, d, f, true);
 
         // prefill: the same over a chunk of tokens
-        r.matmul(qkv_w, None, qkv_b, n_in, xs, qkvs, qkv_rows, d, false);
+        let src = if let Some((nw, nb)) = ln_in {
+            norm(&mut r, nw, nb, xs, xns, true);
+            xns
+        } else {
+            xs
+        };
+        r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
         r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
         let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false;\n{no_qkn}")); // qkprep did the norms
         r.op_pre(k_attn, &[p, rope_tab, qkvs, kc, vc, atts], nh, c);
-        r.matmul(o_w, None, o_b, None, atts, xs, d, nh * hd, true);
-        r.matmul(gate, Some(up), None, n_post, xs, gs, f, d, false);
-        r.matmul(down, None, None, None, gs, xs, d, f, true);
+        if !ln {
+            r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
+        }
+        r.matmul(m1, up, true, m1_b, n_post, src, gs, f, d, false);
+        if ln {
+            r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
+        }
+        r.matmul(m2, None, false, m2_b, None, gs, xs, d, f, true);
     }
     let k_last = r.kernel(include_str!("wgsl/last.wgsl"), &format!("const D = {d}u;"));
     r.op_pre(k_last, &[p, xs, x], d.div_ceil(64), 1);
     let tail = r.prog.len();
-    norm(&mut r, w("model.norm.weight"), x, xn);
+    let fin = if ln { "model.final_layernorm" } else { "model.norm" };
+    norm(&mut r, w(&format!("{fin}.weight")), get(&format!("{fin}.bias")), x, xn, false);
     let head = if head_name == embed_name { embed } else { mat(head_name, eb) };
-    r.matvec(head, None, None, None, xn, r.logits_buf, vocab, d, false); // final norm stays a dispatch: lm_head has ~40k workgroups
+    let head_b = get("lm_head.bias"); // Phi
+    r.matvec(head, None, false, head_b, None, xn, r.logits_buf, vocab, d, false); // final norm stays a dispatch: lm_head has ~40k workgroups
     assert!(vocab >= 256, "vocab under 256");
     let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const V = {vocab}u;"));
     r.op(k_argmax, &[r.logits_buf, r.best_buf], 1, 1);

@@ -11,7 +11,7 @@ pub struct Tok {
     pub vocab: Vec<Vec<u8>>,                 // id -> decoded bytes
     ids: HashMap<Vec<u8>, u32>,              // encoding key -> id (byte-level: raw bytes, sp: utf-8 with ' ' for ▁)
     merges: HashMap<(u32, u32), (u32, u32)>, // (a, b) -> (rank, merged id)
-    special: Vec<(String, u32)>,
+    special: Vec<(String, u32, bool, bool)>, // added tokens: text, id, lstrip, rstrip (they eat the whitespace there)
     byte_id: [u32; 256], // byte-level: single-byte token; sp: <0xNN>. u32::MAX = absent (dropped)
     splits: Vec<String>, // regex pre-tokenizers, applied in order (Isolated)
     sp: bool,
@@ -106,9 +106,9 @@ impl Tok {
                 vocab.resize(id + 1, Vec::new());
             }
             vocab[id] = s.clone().into_bytes();
-            special.push((s, id as u32));
+            special.push((s, id as u32, matches!(a.get("lstrip"), J::Bool(true)), matches!(a.get("rstrip"), J::Bool(true))));
         }
-        special.sort_by_key(|(s, _)| std::cmp::Reverse(s.len())); // longest match first
+        special.sort_by_key(|(s, ..)| std::cmp::Reverse(s.len())); // longest match first
 
         let mut merges = HashMap::new();
         for (rank, mj) in m.get("merges").arr().iter().enumerate() {
@@ -130,7 +130,10 @@ impl Tok {
         for p in flat(t.get("pre_tokenizer"), "pretokenizers") {
             match kind(p) {
                 "Split" => {
-                    assert!(p.get("behavior").str() == "Isolated" && !matches!(p.get("invert"), J::Bool(true)), "tokenizer: Split must be Isolated");
+                    // Removed + invert (Phi-4) keeps the matches: Isolated, as its pattern matches every character.
+                    // ponytail: a gap no alternative matches would be kept, not dropped
+                    let inv = matches!(p.get("invert"), J::Bool(true));
+                    assert!(matches!((p.get("behavior").str(), inv), ("Isolated", false) | ("Removed", true)), "tokenizer: Split must be Isolated");
                     let pat = p.get("pattern");
                     splits.push(match pat.get("Regex") {
                         J::Str(r) => r.clone(),
@@ -177,20 +180,29 @@ impl Tok {
         Tok { vocab, ids, merges, special, byte_id, splits, sp, prepend, ignore_merges, unk }
     }
 
+    /// An added token's id
+    pub fn id(&self, s: &str) -> Option<u32> {
+        self.special.iter().find(|t| t.0 == s).map(|t| t.1)
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
             // earliest added token; specials are sorted longest-first so ties pick the longest
-            let hit = self.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|h| h.0);
-            let (p, n, id) = hit.unwrap_or((rest.len(), 0, 0));
-            if p > 0 {
-                self.plain(&rest[..p], rest.len() == text.len(), &mut out);
+            let hit = self.special.iter().filter_map(|(s, id, l, r)| rest.find(s.as_str()).map(|p| (p, s.len(), *id, *l, *r))).min_by_key(|h| h.0);
+            let (p, n, id, l, r) = hit.unwrap_or((rest.len(), 0, 0, false, false));
+            let before = if l { rest[..p].trim_end() } else { &rest[..p] };
+            if !before.is_empty() {
+                self.plain(before, rest.len() == text.len(), &mut out);
             }
             if n > 0 {
                 out.push(id);
             }
             rest = &rest[p + n..];
+            if r {
+                rest = rest.trim_start();
+            }
         }
         out
     }

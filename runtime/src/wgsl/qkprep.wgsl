@@ -1,6 +1,7 @@
 // qkprep: prefill's attention prep for every token of the chunk (decode's attn does it inline): optional per-head
 // RMSNorm (Qwen3 q_norm / k_norm) and RoPE for q heads (in place) and k heads (into the cache at their position),
-// v into the cache. One workgroup of 64 per (head, token): heads 0..NH are q, NH.. are the kv heads.
+// v into the cache. One workgroup of 64 per (head, token): heads 0..NH are q, NH.. are the kv heads. RoPE turns the
+// first 2 HALF dims of a head (all of them, unless partial rotary).
 // consts: HD, HALF, NH, KVD, QKVR (a token's row in qkv), QKNORM, EPS. prelude: nq, nk
 @group(0) @binding(0) var<storage, read> p: array<u32>;          // [pos0, n, tokens]
 @group(0) @binding(1) var<storage, read> cs: array<f32>;         // RoPE [CTX, HALF, 2] cos, sin
@@ -50,6 +51,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     }
   }
   if (!isq) {
+    for (var i = 2u * HALF + t; i < HD; i += 64u) { kc[kd + i] = hv[i]; } // past the rotary dims (partial rotary): as is
     for (var i = t; i < HD; i += 64u) { vc[kd + i] = qkv[base + KVD + i]; }
   }
 }
