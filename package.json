@@ -10,7 +10,8 @@
     "fmt": "oxfmt",
     "check": "oxfmt --check && oxlint && tsc --noEmit",
     "bench": "bun check/bench.ts",
-    "check:models": "bun check/models.ts"
+    "check:models": "bun check/models.ts",
+    "verify": "bun check/models.ts && bun check/models.ts --quant 8 && bun check/models.ts --quant 4 && bun check/bench.ts"
   },
   "dependencies": {
     "@fontsource-variable/literata": "^5.3.0",

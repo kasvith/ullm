@@ -1,7 +1,8 @@
 # Every push and pull request: the wasm build, lint and typecheck, the production build. Every push to this repo also
 # deploys it with wrangler: main to ullm.kasvith.me, other branches as Previews. Pushes to main also publish the wasm to
 # GitHub's npm registry as @kasvith/ullm-wasm@0.0.0-runtime-<runtime/'s git tree hash>: a commit that doesn't touch
-# runtime/ has the same version as the last one that did. The WebGPU checks (/check) need a GPU: run them by hand.
+# runtime/ has the same version as the last one that did. The WebGPU checks and bench need a GPU: run bun run verify
+# by hand.
 name: ci
 on: [push, pull_request]
 concurrency: # a newer push to the same branch cancels the older run, so an older build never deploys last

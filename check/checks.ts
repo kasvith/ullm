@@ -3,7 +3,8 @@
 // mid-generation resumes in a fresh runtime, and its tokens must equal one uninterrupted run.
 // quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
 // teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
-// Shared by the /check page (check.ts, in a browser) and bun run check:models (models.ts, on Dawn).
+// The library of bun run check:models (models.ts).
+import { local, root } from "./dawn.ts"; // first: before host.ts loads
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type BootOptions, type Runtime } from "../host/host.ts";
 
@@ -26,12 +27,12 @@ const DEEP = 1500; // decode speed is also measured this deep into a context
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
 
-/** opts: where boot() finds the model and the wasm; refs: the URL of check/refs */
-export async function check(id: string, quant: 0 | 4 | 8, opts: BootOptions, refs: string): Promise<Result> {
-  const res: Result = { model: id, pass: false };
+export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
+  const res: Result = { model: id, pass: false },
+    opts = local(id);
   let llm: Runtime | undefined;
   try {
-    const ref: Ref = await (await fetch(`${refs}/${id.replace("/", "__")}.json`)).json();
+    const ref: Ref = await Bun.file(`${root}/check/refs/${id.replace("/", "__")}.json`).json();
     let t = performance.now();
     llm = await boot({ ...opts, quant });
     res.load_s = sec(t);

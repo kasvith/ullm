@@ -9,26 +9,28 @@ By Kasun Vithanage (kasvith.me); live at ullm.kasvith.me.
 
 ```sh
 bun install
-bun run dev      # http://127.0.0.1:8080 (fixed port)
+bun run dev      # http://127.0.0.1:8080 (fixed port): the app
 bun run check    # oxfmt --check, oxlint, tsc: must be clean before every commit
 bun run fmt      # fix formatting
 bun run build    # dist/: the Cloudflare Worker's static assets, ullm.wasm and sw.js
-bun run check:models [<org>/<repo>] [--quant 8|4]   # every reference check, no browser (Dawn under Bun)
-bun run bench    # speed per model and precision on this Mac's GPU, no browser (Dawn under Bun); not in CI
+bun run verify   # before every runtime commit: check:models at 16-bit, q8 and q4, then bench; fails on a failed check
+bun run check:models [<org>/<repo>] [--quant 8|4]   # the reference checks
+bun run bench [model] [0|4|8] [--profile]           # speed, against the last run
 ```
 
-`bun run bench [model] [quant] [--profile] [--base old.json]` (check/bench.ts): prefill and decode tok/s, per-kernel ms
-with `--profile`; it writes bench.json (gitignored), so save one as a baseline to compare against.
+The runtime's correctness and speed are checked by scripts, not in a browser: on this Mac's GPU through Dawn (Chrome's
+WebGPU engine, the `webgpu` package) under Bun, set up by check/dawn.ts. They need a real GPU, so CI can't run them.
+The browser is for UI work. There is no test runner:
 
-There is no test runner. Correctness is check/checks.ts, which needs WebGPU and a real GPU (CI can't run it). Run it at
-16-bit, `--quant 8` and `--quant 4` before every runtime commit:
-
-- Per model: its tokenizer, chat template, greedy generation and a long multi-chunk prompt are compared token for token
-  with `check/refs/<org>__<repo>.json`. Then a snapshot is resumed in a fresh runtime and must continue exactly.
-- Quantized: checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight `-tiny` models are skipped there.
-- `bun run check:models` runs each ref's model in a process of its own, one line each, and exits 1 if any fails.
-- `/check/?model=<org>/<repo>[&quant=8|4]` (dev server) runs the same checks for one model in a browser. The JSON
-  result lands in `#out`, whose class is `ok` or `bad`.
+- `bun run check:models` (check/models.ts) runs check/checks.ts for each ref's model, each in a process of its own: one
+  line per model, exit 1 if any fails. A model's tokenizer, chat template, greedy generation and a long multi-chunk
+  prompt are compared token for token with `check/refs/<org>__<repo>.json`. Then a snapshot is resumed in a fresh
+  runtime and must continue exactly.
+- `--quant 8` or `--quant 4`: weights quantized, checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight
+  `-tiny` models are skipped there.
+- `bun run bench` (check/bench.ts): load time, prefill tok/s (~350 and 1500 tokens) and decode tok/s (short, and 1500
+  tokens deep), best of 3, per model and precision. Each number shows its change against the last run, kept in
+  bench.json (gitignored); `--base old.json` compares with a saved one instead. `--profile`: per-kernel GPU ms.
 
 References come from HF transformers (needs uv):
 
@@ -39,9 +41,10 @@ uv run --with torch --with transformers python check/tiny.py <dir with config + 
 
 `tiny.py` makes a 2-layer random-weight copy of an architecture, for models too big for an fp32 reference.
 
-Rust changes need no rebuild step: the dev server runs cargo when the page requests `/ullm.wasm`, so reload the page.
-Model files come through the dev server's Hugging Face mirror (`/hf`), saved in `models/hf/`. A model not there yet
-downloads on first use, so ask before loading a new (large) one.
+Rust changes need no rebuild step: the scripts run cargo first, and so does the dev server when a page requests
+`/ullm.wasm` (reload the page).
+Model files come through the dev server's Hugging Face mirror (`/hf`), saved in `models/hf/`, where the scripts read
+them. A model not there yet downloads on first use in the app, so ask before loading a new (large) one.
 
 ## Architecture
 
@@ -77,7 +80,7 @@ downloads on first use, so ask before loading a new (large) one.
 - `sw.ts` is a production-only service worker for the app shell.
 
 **vite.plugin.ts**
-- Dev endpoints: `/ullm.wasm` (runs cargo first), the `/hf` mirror, `/hf/downloaded.json` and `/check/refs.json`.
+- Dev endpoints: `/ullm.wasm` (runs cargo first), the `/hf` mirror and `/hf/downloaded.json`.
 - On build it emits `ullm.wasm` and `sw.js`, whose precache list and cache name are generated from the bundle.
 
 **Deploy (.github/workflows/ci.yml)**

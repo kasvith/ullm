@@ -15,7 +15,8 @@ state) and resumed in another tab or worker: the model loads as usual, the conve
 - `runtime/` — Rust → `wasm32-unknown-unknown`: model, tokenizer, sampler, WGSL kernels
 - `host/` — TypeScript host: `host.ts` (WebGPU + wasm glue, snapshots), `chat.ts` (chat templates), `worker.ts`
 - `app/` — chat UI: React (with React Compiler), Tailwind, shadcn/ui
-- `check/` — correctness page: runtime vs Hugging Face transformers (`ref.py` writes `refs/`)
+- `check/` — correctness and speed scripts on Dawn under Bun: runtime vs Hugging Face transformers (`ref.py` writes
+  `refs/`), and the bench
 - `vite.config.ts`, `vite.plugin.ts` — dev server: HF mirror (`/hf`, cached in `models/`), wasm build (`/ullm.wasm`)
 
 ## Develop
@@ -24,7 +25,8 @@ Needs [Bun](https://bun.sh), Rust with the `wasm32-unknown-unknown` target, and 
 
 ```sh
 bun install
-bun run dev        # http://127.0.0.1:8080 (chat) and /check (all reference checks)
+bun run dev        # http://127.0.0.1:8080 (chat)
+bun run verify     # reference checks at 16-bit, 8- and 4-bit, then the speed bench (needs a GPU; not in CI)
 bun run build      # dist/: the Cloudflare Worker's static assets (wrangler.jsonc)
 bun run deploy     # build, then wrangler deploy to ullm.kasvith.me
 bun run typecheck
@@ -40,7 +42,8 @@ Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<repo>
 ```
 
-Quantized (`/check/?quant=8` or `4`): agreement with the reference's greedy tokens, teacher-forced.
+`bun run check:models [<org>/<repo>] [--quant 8|4]` compares the runtime with them. Quantized: agreement with the
+reference's greedy tokens, teacher-forced.
 
 Supported architectures: Llama, Mistral, Qwen2, Qwen3, Phi-3/3.5/4-mini and Phi-1/1.5/2 (bf16/f16/f32 safetensors;
 stored as is, or 8-/4-bit).

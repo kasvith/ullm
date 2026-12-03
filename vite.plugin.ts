@@ -2,7 +2,6 @@
 //  /ullm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
 //  /hf/<org>/<repo>/resolve/<main or a commit>/<file>   HF mirror: served from models/hf/, fetched + saved on first use
 //  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
-//  /check             -> /check/ (the check page)
 // `vite build` emits ullm.wasm next to the app, and sw.js (app/sw.ts).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -102,7 +101,6 @@ export function ullm(): Plugin {
         const url = new URL(req.url!, "http://localhost"),
           path = url.pathname;
         try {
-          if (path === "/check") return res.writeHead(302, { location: `/check/${url.search}` }).end();
           if (path === "/hf/downloaded.json")
             return send(res, 200, JSON.stringify(await downloaded()), "application/json");
           if (path.startsWith("/hf/")) return await hf(path, res);

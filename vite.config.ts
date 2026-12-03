@@ -6,8 +6,7 @@ import { defineConfig } from "vite";
 import { ullm } from "./vite.plugin.ts";
 
 // The app: index.html (app/). The build is the Cloudflare Worker's assets (wrangler.jsonc). The Cloudflare plugin is
-// build only: dev serves the app itself, and miniflare doesn't run under `bun --bun`. /check/ (check/index.html) is
-// dev only: it needs the dev server's HF mirror and refs.
+// build only: dev serves the app itself, and miniflare doesn't run under `bun --bun`.
 export default defineConfig(({ command }) => ({
   plugins: [
     ullm(),

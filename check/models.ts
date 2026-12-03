@@ -3,7 +3,7 @@
 // weights, check/tiny.py) are skipped when quantized: nothing for 4 or 8 bits to keep. One line per model; exits 1 if
 // any fails. A single model also prints its full result when it fails.
 import { readdir } from "node:fs/promises";
-import { local, root } from "./dawn.ts"; // first: before host.ts loads
+import { root } from "./dawn.ts"; // first: before host.ts loads
 import { check, row } from "./checks.ts";
 
 const args = process.argv.slice(2),
@@ -12,7 +12,7 @@ const args = process.argv.slice(2),
   id = args.find((a, i) => !a.startsWith("--") && (qi < 0 || i !== qi + 1));
 
 if (id) {
-  const r = await check(id, quant, local(id), `${root}/check/refs`);
+  const r = await check(id, quant);
   console.log(row(r, quant));
   if (!r.pass) console.log(JSON.stringify(r, null, 1));
   process.exit(r.pass ? 0 : 1); // Dawn keeps the event loop alive

@@ -1,8 +1,9 @@
 // bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (dawn.ts), with the models
 // already in models/hf. Per model and precision: load time; prefill tok/s of the ref's long prompt (~350 tokens) and of
 // ~1500 tokens; decode tok/s after the ref's chat prompt and ~1500 tokens deep (64 tokens each). Best of 3: the GPU is
-// shared, and others only ever slow a run down. Prints a table and writes bench.json; --base <a saved bench.json> adds
-// the change against it. --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk.
+// shared, and others only ever slow a run down. Prints a table, each number with its change against the last run of
+// the same model and precision, kept in bench.json (gitignored; --base <a saved one>: against that instead).
+// --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk.
 //   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
@@ -22,7 +23,10 @@ const DEEP = 1500;
 const args = process.argv.slice(2),
   profile = args.includes("--profile"),
   bi = args.indexOf("--base"),
-  base = bi < 0 ? {} : await Bun.file(args[bi + 1]!).json(),
+  last = await Bun.file(`${root}/bench.json`)
+    .json()
+    .catch(() => ({})),
+  base = bi < 0 ? last : await Bun.file(args[bi + 1]!).json(),
   pos = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1)),
   q = pos.find((a) => /^[048]$/.test(a)),
   want = pos.find((a) => a !== q);
@@ -97,5 +101,5 @@ for (const [model, quant] of runs) {
 }
 console.log("tok/s, but load s");
 console.table(rows);
-await Bun.write(`${root}/bench.json`, JSON.stringify(results, null, 1));
+await Bun.write(`${root}/bench.json`, JSON.stringify({ ...last, ...results }, null, 1));
 process.exit(); // Dawn keeps the event loop alive
