@@ -42,4 +42,5 @@ uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<
 
 Quantized (`/check/?quant=8` or `4`): agreement with the reference's greedy tokens, teacher-forced.
 
-Supported architectures: Llama, Mistral, Qwen2, Qwen3 (bf16/f16/f32 safetensors; stored as is, or 8-/4-bit).
+Supported architectures: Llama, Mistral, Qwen2, Qwen3, Phi-3/3.5/4-mini and Phi-1/1.5/2 (bf16/f16/f32 safetensors;
+stored as is, or 8-/4-bit).
