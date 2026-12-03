@@ -5,7 +5,10 @@
     "dev": "bun --bun vite",
     "build": "[ -n \"$WORKERS_CI\" ] && ! command -v cargo >/dev/null && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown; PATH=\"$HOME/.cargo/bin:$PATH\" bun --bun vite build",
     "deploy": "bun run build && wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "check": "oxfmt --check && oxlint && tsc --noEmit"
   },
   "dependencies": {
     "@huggingface/jinja": "^0.5.13",
@@ -31,9 +34,17 @@
     "@vitejs/plugin-react": "^6.3.1",
     "@webgpu/types": "^0.1.74",
     "babel-plugin-react-compiler": "^1.0.0",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "wrangler": "^4.170.0"
   },
-  "type": "module"
+  "type": "module",
+  "author": "Kasun Vithanage (https://kasvith.me)",
+  "homepage": "https://ullm.kasvith.me",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kasvith/ullm"
+  }
 }

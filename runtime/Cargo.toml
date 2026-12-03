@@ -2,6 +2,7 @@
 name = "ullm"
 version = "0.1.0"
 edition = "2024"
+authors = ["Kasun Vithanage"]
 
 [lib]
 crate-type = ["cdylib"]

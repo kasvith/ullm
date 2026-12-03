@@ -10,10 +10,14 @@ export type Request = ["boot", BootOptions] | ["generate", string | null, Genera
 let llm: Runtime;
 onmessage = async ({ data: [op, a, b] }: MessageEvent<Request>) => {
   try {
-    if (op === "boot") (llm = await boot(a as BootOptions)), postMessage(["ready", llm.meta]);
+    if (op === "boot") {
+      llm = await boot(a as BootOptions);
+      postMessage(["ready", llm.meta]);
+    }
     if (op === "generate") {
       const ids: number[] = [];
-      for await (const s of llm.generate(a as string | null, { ...(b as GenerateOptions), ids })) postMessage(["text", s]);
+      for await (const s of llm.generate(a as string | null, { ...(b as GenerateOptions), ids }))
+        postMessage(["text", s]);
       postMessage(["done", ids]);
     }
     if (op === "snapshot") postMessage(["snapshot", await llm.snapshot(a)]);

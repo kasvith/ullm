@@ -8,10 +8,20 @@ import { boot, type Runtime } from "../host/host.ts";
 import type { Request } from "../host/worker.ts";
 
 type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: string };
-type Ref = { messages: Message[]; prompt: string; prompt_ids: number[]; toks: [string, number[]][]; gen_ids: number[]; text: string | null; long?: Gen };
+type Ref = {
+  messages: Message[];
+  prompt: string;
+  prompt_ids: number[];
+  toks: [string, number[]][];
+  gen_ids: number[];
+  text: string | null;
+  long?: Gen;
+};
 type Result = Record<string, any> & { model: string; pass: boolean };
 
-const q = new URLSearchParams(location.search), model = q.get("model"), quant = +(q.get("quant") ?? 0) as 0 | 4 | 8;
+const q = new URLSearchParams(location.search),
+  model = q.get("model"),
+  quant = +(q.get("quant") ?? 0) as 0 | 4 | 8;
 // What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
 // which 4 bits are too few for). A broken one gets near 0.
 const AGREE = { 8: 0.9, 4: 0.5 };
@@ -35,34 +45,45 @@ if (model) {
     const r = await new Promise<Result>((done) => {
       const t = setInterval(() => {
         const o = frame.contentDocument?.getElementById("out");
-        if (o && o.textContent !== "running…") clearInterval(t), done(JSON.parse(o.textContent!));
+        if (!o || o.textContent === "running…") return;
+        clearInterval(t);
+        done(JSON.parse(o.textContent!));
       }, 250);
     });
     frame.remove();
     pass &&= r.pass;
-    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
+    rows.push(
+      `${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`,
+    );
   }
   out.className = pass ? "ok" : "bad";
   out.textContent = rows.join("\n");
 }
 
-async function check(model: string): Promise<Result> {
-  const res: Result = { model, pass: false };
+async function check(id: string): Promise<Result> {
+  const res: Result = { model: id, pass: false };
   try {
-    const ref: Ref = await (await fetch(`/check/refs/${model.replace("/", "__")}.json`)).json();
+    const ref: Ref = await (await fetch(`/check/refs/${id.replace("/", "__")}.json`)).json();
     let t = performance.now();
-    const llm = await boot({ model, hf: "/hf", quant });
+    const llm = await boot({ model: id, hf: "/hf", quant });
     res.load_s = sec(t);
-    res.tok_fail = ref.toks.filter(([s, ids]) => !same(llm.tokenize(s), ids)).map(([s, ids]) => ({ s, got: llm.tokenize(s), want: ids }));
+    res.tok_fail = ref.toks
+      .filter(([s, ids]) => !same(llm.tokenize(s), ids))
+      .map(([s, ids]) => ({ s, got: llm.tokenize(s), want: ids }));
     res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
     const rendered = chatTemplate(llm.meta)?.(ref.messages);
     res.template_ok = rendered === ref.prompt;
     if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
     if (ref.text != null) {
       const ids: number[] = [];
-      let text = "", n = 0, first = 0;
+      let text = "",
+        n = 0,
+        first = 0;
       t = performance.now();
-      for await (const s of llm.generate(ref.prompt, { temp: 0, max: ref.gen_ids.length, ids })) (text += s), n++ || (first = performance.now());
+      for await (const s of llm.generate(ref.prompt, { temp: 0, max: ref.gen_ids.length, ids })) {
+        text += s;
+        if (!n++) first = performance.now();
+      }
       const end = performance.now();
       let k = 0;
       while (k < ids.length && ids[k] === ref.gen_ids[k]) k++;
@@ -94,10 +115,19 @@ async function check(model: string): Promise<Result> {
       let k = 0;
       while (k < ids.length && ids[k] === ref.long.gen_ids[k]) k++;
       res.long_match = `${k}/${ref.long.gen_ids.length}`;
-      res.long_ok = same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) && (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
+      res.long_ok =
+        same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) &&
+        (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
     }
     Object.assign(res, await snapshotRoundTrip(llm, ref.prompt));
-    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.long_ok !== false && res.agree_ok !== false && res.snap_ok;
+    res.pass =
+      !res.tok_fail.length &&
+      res.prompt_ok &&
+      res.template_ok &&
+      res.gen_ok !== false &&
+      res.long_ok !== false &&
+      res.agree_ok !== false &&
+      res.snap_ok;
   } catch (e) {
     res.error = String((e as Error).stack ?? e);
   }
@@ -111,18 +141,21 @@ async function snapshotRoundTrip(llm: Runtime, prompt: string) {
     for await (const _ of llm.generate(prompt, { temp: 0.8, max, ids }));
     return ids;
   };
-  llm.reset(), llm.seed(7);
+  llm.reset();
+  llm.seed(7);
   const whole = await run(24);
-  llm.reset(), llm.seed(7);
+  llm.reset();
+  llm.seed(7);
   const head = await run(8);
   let t = performance.now();
   const snap = await llm.snapshot();
   const r: Record<string, unknown> = { snap_s: sec(t), snap_mb: +(snap.size / 1e6).toFixed(1) };
   const w = new Worker(new URL("../host/worker.ts", import.meta.url), { type: "module" });
-  const call = (...msg: Request) => new Promise<any>((ok, bad) => {
-    w.onmessage = ({ data: [k, v] }) => (k === "error" ? bad(new Error(v)) : k !== "text" && ok(v));
-    w.postMessage(msg);
-  });
+  const call = (...msg: Request) =>
+    new Promise<any>((ok, bad) => {
+      w.onmessage = ({ data: [k, v] }) => (k === "error" ? bad(new Error(v)) : k !== "text" && ok(v));
+      w.postMessage(msg);
+    });
   t = performance.now();
   await call("boot", { snap, hf: "/hf" });
   r.resume_s = sec(t);

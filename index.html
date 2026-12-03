@@ -3,10 +3,43 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ullm</title>
+<title>ullm: language models in your browser, on your GPU</title>
+<meta name="description" content="Chat with open language models (Llama, Qwen, SmolLM) running entirely in your browser with WebGPU. Nothing you type leaves your machine. Save a conversation to a small file and pick it up later.">
+<meta name="author" content="Kasun Vithanage">
+<link rel="canonical" href="https://ullm.kasvith.me/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#f5f6f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17181b" media="(prefers-color-scheme: dark)">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ullm">
+<meta property="og:url" content="https://ullm.kasvith.me/">
+<meta property="og:title" content="ullm: language models in your browser, on your GPU">
+<meta property="og:description" content="Open language models running entirely in your browser with WebGPU. Nothing you type leaves your machine.">
+<meta property="og:image" content="https://ullm.kasvith.me/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="ullm: Language models that run in your browser, on your GPU.">
+<meta name="twitter:card" content="summary_large_image">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebApplication",
+  "name": "ullm",
+  "url": "https://ullm.kasvith.me/",
+  "description": "Open language models running entirely in your browser with WebGPU.",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Any, in a browser with WebGPU",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "author": { "@type": "Person", "name": "Kasun Vithanage", "url": "https://kasvith.me" },
+  "codeRepository": "https://github.com/kasvith/ullm"
+}
+</script>
 <script type="module" src="/app/main.tsx"></script>
 </head>
 <body>
 <div id="root"></div>
+<noscript>ullm runs language models in your browser with WebGPU, and needs JavaScript to do it.</noscript>
 </body>
 </html>

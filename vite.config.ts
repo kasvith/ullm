@@ -9,7 +9,13 @@ import { ullm } from "./vite.plugin.ts";
 // build only: dev serves the app itself, and miniflare doesn't run under `bun --bun`. /check/ (check/index.html) is
 // dev only: it needs the dev server's HF mirror and refs.
 export default defineConfig(({ command }) => ({
-  plugins: [ullm(), react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), command === "build" && cloudflare()],
+  plugins: [
+    ullm(),
+    react(),
+    babel({ presets: [reactCompilerPreset()] }),
+    tailwindcss(),
+    command === "build" && cloudflare(),
+  ],
   resolve: { alias: { "@": `${import.meta.dirname}/app` } },
   server: {
     host: "127.0.0.1", // WebGPU needs a secure context: localhost is one

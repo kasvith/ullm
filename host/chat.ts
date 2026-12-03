@@ -3,6 +3,8 @@
 import { Template } from "@huggingface/jinja";
 import type { Meta } from "./host.ts";
 
+const special = (x: unknown) => (typeof x === "string" ? x : ((x as { content?: string })?.content ?? "")); // a token, or its AddedToken form
+
 export type Message = { role: "system" | "user" | "assistant"; content: string };
 
 /** messages => prompt string, or null for models without a template (base models) */
@@ -12,6 +14,11 @@ export function chatTemplate(meta: Meta): ((messages: Message[]) => string) | nu
   if (Array.isArray(tpl)) tpl = (tpl.find((t) => t.name === "default") ?? tpl[0]).template;
   if (!tpl) return null;
   const t = new Template(tpl);
-  const special = (x: unknown) => (typeof x === "string" ? x : ((x as { content?: string })?.content ?? ""));
-  return (messages) => t.render({ messages, add_generation_prompt: true, bos_token: special(tc.bos_token), eos_token: special(tc.eos_token) });
+  return (messages) =>
+    t.render({
+      messages,
+      add_generation_prompt: true,
+      bos_token: special(tc.bos_token),
+      eos_token: special(tc.eos_token),
+    });
 }

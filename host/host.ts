@@ -4,9 +4,17 @@
 // tokens, the sampler's rng, and the KV cache rows in use (MBs, not the GBs of weights). boot({ snap }) loads the
 // model as usual, then puts those back.
 const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-const SMALL = ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "model.safetensors.index.json"];
+const SMALL = [
+  "config.json",
+  "generation_config.json",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  "chat_template.jinja",
+  "model.safetensors.index.json",
+];
 const CHUNK = 1 << 26; // weights stream to the GPU in 64 MB pieces
-const enc = new TextEncoder(), dec = new TextDecoder();
+const enc = new TextEncoder(),
+  dec = new TextDecoder();
 
 /** configs + chat template: what a frontend needs to build prompts */
 export type Meta = { chat_template?: string } & Record<string, any>;
@@ -47,10 +55,26 @@ type Exports = {
 // dst is then the first group, gb file bytes per group, qoff where the scales start)
 type Upload = { b: number; off: number; n: number; dst: number; k?: number; gb?: number; qoff?: number };
 type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
-type SnapHead = { ullm: 2; model: string; ctx: number; quant: number; app: unknown; context: number[]; parts: number[] };
+type SnapHead = {
+  ullm: 2;
+  model: string;
+  ctx: number;
+  quant: number;
+  app: unknown;
+  context: number[];
+  parts: number[];
+};
 type Bind = [GPUComputePipeline, GPUBindGroup, number, number[]]; // pipeline, group, kernel handle, buffer handles
 
-export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://huggingface.co", ctx = 2048, quant = 0, onProgress = () => {}, snap }: BootOptions) {
+export async function boot({
+  wasm = "/ullm.wasm",
+  model = "",
+  hf = "https://huggingface.co",
+  ctx = 2048,
+  quant = 0,
+  onProgress = () => {},
+  snap,
+}: BootOptions) {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw new Error("WebGPU not available");
   const L = adapter.limits;
@@ -69,10 +93,17 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`);
   const named = (n: string) => files.find((f) => f.name === n);
 
-  let mem: WebAssembly.Memory, staging: GPUBuffer | undefined, pending: Promise<void> | undefined, panic: string | undefined;
+  let mem: WebAssembly.Memory,
+    staging: GPUBuffer | undefined,
+    pending: Promise<void> | undefined,
+    panic: string | undefined;
   let lastRun: Uint32Array | undefined; // the last program run, for profile()
   const ahead = new Map<string, { prog: Uint32Array; cb: GPUCommandBuffer }>(); // per program: its next run's commands
-  const bufs: GPUBuffer[] = [], kernels: GPUComputePipeline[] = [], codes: string[] = [], binds: Bind[] = [], regex: Record<string, RegExp> = {};
+  const bufs: GPUBuffer[] = [],
+    kernels: GPUComputePipeline[] = [],
+    codes: string[] = [],
+    binds: Bind[] = [],
+    regex: Record<string, RegExp> = {};
   const u8 = (p: number, n: number) => new Uint8Array(mem.buffer, p, n);
   const u32 = (p: number, n: number) => new Uint32Array(mem.buffer, p, n);
   const str = (p: number, n: number) => dec.decode(u8(p, n));
@@ -82,12 +113,17 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     buf: (size: number) => bufs.push(device.createBuffer({ size, usage: STORAGE })) - 1,
     kernel: (code: string) => {
       const module = device.createShaderModule({ code });
-      module.getCompilationInfo().then((i) => i.messages.forEach((m) => console.error(`wgsl ${m.lineNum}:${m.linePos} ${m.message}\n${code}`)));
+      module
+        .getCompilationInfo()
+        .then((i) => i.messages.forEach((m) => console.error(`wgsl ${m.lineNum}:${m.linePos} ${m.message}\n${code}`)));
       codes.push(code);
-      return kernels.push(device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } })) - 1;
+      return (
+        kernels.push(device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } })) - 1
+      );
     },
     bind: (k: number, ids: number[]) => {
-      const pipe = kernels[k]!, entries = ids.map((b, i) => ({ binding: i, resource: { buffer: bufs[b]! } }));
+      const pipe = kernels[k]!,
+        entries = ids.map((b, i) => ({ binding: i, resource: { buffer: bufs[b]! } }));
       return binds.push([pipe, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries }), k, ids]) - 1;
     },
   };
@@ -101,12 +137,19 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     },
     host_split: (rp: number, rn: number, sp: number, sn: number, out: number) => {
       const re = (regex[rp + ":" + rn] ??= new RegExp(str(rp, rn), "gu"));
-      const s = str(sp, sn), ends: number[] = [];
-      let at = 0, b = 0;
+      const s = str(sp, sn),
+        ends: number[] = [];
+      let at = 0,
+        b = 0;
       const cut = (to: number) => {
-        if (to > at) ends.push((b += enc.encode(s.slice(at, to)).length)), (at = to);
+        if (to <= at) return;
+        ends.push((b += enc.encode(s.slice(at, to)).length));
+        at = to;
       };
-      for (const m of s.matchAll(re)) cut(m.index), cut(m.index + m[0].length);
+      for (const m of s.matchAll(re)) {
+        cut(m.index);
+        cut(m.index + m[0].length);
+      }
       cut(s.length);
       u32(out, ends.length).set(ends);
       return ends.length;
@@ -121,22 +164,28 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     gpu_buf: (size: number) => mk.buf(Math.ceil(size / 16) * 16 || 16),
     gpu_write: (b: number, off: number, p: number, n: number) => device.queue.writeBuffer(bufs[b]!, off, u8(p, n)),
     gpu_upload: (b: number, f: number, off: number, n: number, dst = 0) => files[f]!.uploads!.push({ b, off, n, dst }), // runs after init(): see below
-    gpu_convert: (k: number, b: number, f: number, off: number, n: number, dst: number, gb: number, qoff: number) => files[f]!.uploads!.push({ b, off, n, dst, k, gb, qoff }),
+    gpu_convert: (k: number, b: number, f: number, off: number, n: number, dst: number, gb: number, qoff: number) =>
+      files[f]!.uploads!.push({ b, off, n, dst, k, gb, qoff }),
     gpu_kernel: (p: number, n: number) => mk.kernel(str(p, n)),
     gpu_bind: (k: number, p: number, n: number) => mk.bind(k, [...u32(p, n)]),
     gpu_run: (p: number, n: number) => {
       // A program (decode: a token; prefill: a chunk of prompt tokens) runs the same dispatches every time (tokens and
       // positions are in a buffer), so its next run's commands are encoded right after this submit, while the GPU is busy.
-      const prog = u32(p, n * 4), key = `${p}:${n}`, a = ahead.get(key), same = a?.prog.every((v, i) => v === prog[i]);
+      const prog = u32(p, n * 4),
+        key = `${p}:${n}`,
+        a = ahead.get(key),
+        same = a?.prog.every((v, i) => v === prog[i]);
       device.queue.submit([same ? a!.cb : encode(prog)]);
       lastRun = same ? a!.prog : prog.slice();
       ahead.set(key, { prog: lastRun, cb: encode(lastRun) });
     },
     gpu_read: (b: number, p: number, n: number) => {
-      if (!staging || staging.size < n) staging = device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      const st = staging, enc = device.createCommandEncoder();
-      enc.copyBufferToBuffer(bufs[b]!, 0, st, 0, n);
-      device.queue.submit([enc.finish()]);
+      if (!staging || staging.size < n)
+        staging = device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const st = staging,
+        e = device.createCommandEncoder();
+      e.copyBufferToBuffer(bufs[b]!, 0, st, 0, n);
+      device.queue.submit([e.finish()]);
       pending = st.mapAsync(GPUMapMode.READ, 0, n).then(() => {
         u8(p, n).set(new Uint8Array(st.getMappedRange(0, n)));
         st.unmap();
@@ -145,7 +194,8 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   };
 
   function encode(prog: Uint32Array) {
-    const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
+    const e = device.createCommandEncoder(),
+      pass = e.beginComputePass();
     let last: GPUComputePipeline | undefined;
     for (let i = 0; i < prog.length; i += 4) {
       const [pipe, bg] = binds[prog[i]!]!;
@@ -154,7 +204,7 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
       pass.dispatchWorkgroups(prog[i + 1]!, prog[i + 2], prog[i + 3]);
     }
     pass.end();
-    return enc.finish();
+    return e.finish();
   }
 
   const { instance } = await WebAssembly.instantiate(await (await fetch(wasm)).arrayBuffer(), { host });
@@ -163,45 +213,61 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   try {
     ex.init(ctx, quant, device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0);
   } catch (e) {
-    throw new Error(panic ?? (e as Error).message); // e.g. "model_type gemma2 not supported yet"
+    throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
   const total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   let done = 0;
   // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
-  await Promise.all(files.filter((f) => f.s).map(async ({ s, uploads }) => {
-    let piece: GPUBuffer | undefined, prm: GPUBuffer | undefined; // conversions: the file bytes, and [g, n, qoff]
-    const groups = new Map<string, GPUBindGroup>();
-    uploads!.sort((a, b) => a.off - b.off);
-    for (const u of uploads!) {
-      await s!.take(u.off - s!.pos, false); // skip tensors the model doesn't use
-      for (let at = 0; at < u.n; ) {
-        const n = Math.min(u.n - at, CHUNK), chunk = (await s!.take(n))!;
-        if (u.k == null) device.queue.writeBuffer(bufs[u.b]!, u.dst + at, n % 4 ? pad4(chunk) : chunk);
-        else {
-          piece ??= device.createBuffer({ size: CHUNK, usage: STORAGE });
-          prm ??= device.createBuffer({ size: 16, usage: STORAGE });
-          device.queue.writeBuffer(piece, 0, chunk);
-          device.queue.writeBuffer(prm, 0, new Uint32Array([u.dst + at / u.gb!, n / u.gb!, u.qoff!]));
-          const pipe = kernels[u.k]!, key = `${u.k}:${u.b}`;
-          if (!groups.has(key)) groups.set(key, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [prm, piece, bufs[u.b]!].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
-          const e = device.createCommandEncoder(), pass = e.beginComputePass();
-          pass.setPipeline(pipe);
-          pass.setBindGroup(0, groups.get(key)!);
-          pass.dispatchWorkgroups(Math.ceil(n / u.gb! / 128)); // a thread per pair of groups
-          pass.end();
-          device.queue.submit([e.finish()]);
+  await Promise.all(
+    files
+      .filter((f) => f.s)
+      .map(async ({ s, uploads }) => {
+        let piece: GPUBuffer | undefined, prm: GPUBuffer | undefined; // conversions: the file bytes, and [g, n, qoff]
+        const groups = new Map<string, GPUBindGroup>();
+        uploads!.sort((a, b) => a.off - b.off);
+        for (const u of uploads!) {
+          await s!.take(u.off - s!.pos, false); // skip tensors the model doesn't use
+          for (let at = 0; at < u.n;) {
+            const n = Math.min(u.n - at, CHUNK),
+              chunk = (await s!.take(n))!;
+            if (u.k == null) device.queue.writeBuffer(bufs[u.b]!, u.dst + at, n % 4 ? pad4(chunk) : chunk);
+            else {
+              piece ??= device.createBuffer({ size: CHUNK, usage: STORAGE });
+              prm ??= device.createBuffer({ size: 16, usage: STORAGE });
+              device.queue.writeBuffer(piece, 0, chunk);
+              device.queue.writeBuffer(prm, 0, new Uint32Array([u.dst + at / u.gb!, n / u.gb!, u.qoff!]));
+              const pipe = kernels[u.k]!,
+                key = `${u.k}:${u.b}`;
+              if (!groups.has(key))
+                groups.set(
+                  key,
+                  device.createBindGroup({
+                    layout: pipe.getBindGroupLayout(0),
+                    entries: [prm, piece, bufs[u.b]!].map((buffer, binding) => ({ binding, resource: { buffer } })),
+                  }),
+                );
+              const e = device.createCommandEncoder(),
+                pass = e.beginComputePass();
+              pass.setPipeline(pipe);
+              pass.setBindGroup(0, groups.get(key)!);
+              pass.dispatchWorkgroups(Math.ceil(n / u.gb! / 128)); // a thread per pair of groups
+              pass.end();
+              device.queue.submit([e.finish()]);
+            }
+            at += n;
+            onProgress("weights", (done += n), total);
+          }
         }
-        at += n;
-        onProgress("weights", (done += n), total);
-      }
-    }
-    s!.cancel();
-    await device.queue.onSubmittedWorkDone();
-    piece?.destroy(), prm?.destroy();
-  }));
-  const text = (n: string) => named(n) && dec.decode(named(n)!.bytes);
-  const meta: Meta = { chat_template: text("chat_template.jinja") || undefined };
-  for (const n of ["config.json", "generation_config.json", "tokenizer_config.json"]) meta[n] = named(n) && JSON.parse(text(n) as string);
+        s!.cancel();
+        await device.queue.onSubmittedWorkDone();
+        piece?.destroy();
+        prm?.destroy();
+      }),
+  );
+  const textOf = (n: string) => named(n) && dec.decode(named(n)!.bytes);
+  const meta: Meta = { chat_template: textOf("chat_template.jinja") || undefined };
+  for (const n of ["config.json", "generation_config.json", "tokenizer_config.json"])
+    meta[n] = named(n) && JSON.parse(textOf(n) as string);
   await device.queue.onSubmittedWorkDone();
 
   const out = () => u8(ex.out_ptr(), ex.out_len()).slice();
@@ -213,7 +279,10 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   // Stream decoded text continuing `context` (the full conversation, special tokens allowed; or its token ids).
   // KV for the part of `context` already processed is reused. Pass `ids: []` to collect token ids.
   // context null: keep generating from where the runtime is (e.g. right after boot({ snap })).
-  async function* generate(context: string | number[] | null, { temp = 0, topK = 40, max = 256, ids }: GenerateOptions = {}) {
+  async function* generate(
+    context: string | number[] | null,
+    { temp = 0, topK = 40, max = 256, ids }: GenerateOptions = {},
+  ) {
     if (context != null) {
       if (typeof context === "string") put(context);
       else u8(ex.inbuf(context.length * 4), context.length * 4).set(new Uint8Array(Uint32Array.from(context).buffer));
@@ -253,17 +322,30 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     await pending;
     const parts: Blob[] = [];
     for (const [b, n] of kv()) parts.push(await readBuf(bufs[b]!, n));
-    const head: SnapHead = { ullm: 2, model, ctx, quant, app, context: words(ex.save()), parts: parts.map((p) => p.size) };
-    const h = enc.encode(JSON.stringify(head)), n = new DataView(new ArrayBuffer(8));
+    const head: SnapHead = {
+      ullm: 2,
+      model,
+      ctx,
+      quant,
+      app,
+      context: words(ex.save()),
+      parts: parts.map((p) => p.size),
+    };
+    const h = enc.encode(JSON.stringify(head)),
+      n = new DataView(new ArrayBuffer(8));
     n.setBigUint64(0, BigInt(h.length), true);
     return new Blob([n, h, ...parts]);
   }
   async function readBuf(b: GPUBuffer, size: number) {
     if (!size) return new Blob([]);
-    const st = device.createBuffer({ size: Math.min(size, CHUNK), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const st = device.createBuffer({
+      size: Math.min(size, CHUNK),
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
     const chunks: Uint8Array<ArrayBuffer>[] = [];
     for (let at = 0; at < size; at += st.size) {
-      const n = Math.min(st.size, size - at), e = device.createCommandEncoder();
+      const n = Math.min(st.size, size - at),
+        e = device.createCommandEncoder();
       e.copyBufferToBuffer(b, at, st, 0, n);
       device.queue.submit([e.finish()]);
       await st.mapAsync(GPUMapMode.READ, 0, n);
@@ -279,30 +361,47 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   // the context is reset afterwards.
   async function profile(reps = 20) {
     if (!lastRun) throw new Error("generate a token first");
-    const prog = Array.from({ length: lastRun.length / 4 }, (_, i) => [...lastRun!.subarray(i * 4, i * 4 + 4)] as [number, number, number, number]);
+    const prog = Array.from(
+      { length: lastRun.length / 4 },
+      (_, i) => [...lastRun!.subarray(i * 4, i * 4 + 4)] as [number, number, number, number],
+    );
     const label = ([bg]: (typeof prog)[number]) => {
-      const code = codes[binds[bg]![2]]!, c = (n: string) => code.match(new RegExp(`const ${n} = (\\w+)`))?.[1]?.replace(/u$/, "");
+      const code = codes[binds[bg]![2]]!,
+        c = (n: string) => code.match(new RegExp(`const ${n} = (\\w+)`))?.[1]?.replace(/u$/, "");
       const name = code.match(/^\/\/ (\w+):/m)?.[1] ?? "?";
-      return name === "matvec" || name === "matmul" ? `${name} ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}` : name;
+      return name === "matvec" || name === "matmul"
+        ? `${name} ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}`
+        : name;
     };
     const time = async (ds: typeof prog) => {
-      const t = performance.now(), e = device.createCommandEncoder(), pass = e.beginComputePass();
+      const t = performance.now(),
+        e = device.createCommandEncoder(),
+        pass = e.beginComputePass();
       for (let i = 0; i < reps; i++)
-        for (const [bg, x, y, z] of ds) pass.setPipeline(binds[bg]![0]), pass.setBindGroup(0, binds[bg]![1]), pass.dispatchWorkgroups(x, y, z);
+        for (const [bg, x, y, z] of ds) {
+          pass.setPipeline(binds[bg]![0]);
+          pass.setBindGroup(0, binds[bg]![1]);
+          pass.dispatchWorkgroups(x, y, z);
+        }
       pass.end();
       device.queue.submit([e.finish()]);
       await device.queue.onSubmittedWorkDone();
       return (performance.now() - t) / reps;
     };
     await time(prog); // clocks up
-    const all = await time(prog), labels = prog.map(label), r2 = (x: number) => Math.round(x * 100) / 100;
-    const kernels = [];
+    const all = await time(prog),
+      labels = prog.map(label);
+    const costs = [];
     for (const l of new Set(labels)) {
       const without = await time(prog.filter((_, i) => labels[i] !== l));
-      kernels.push({ kernel: l, count: labels.filter((x) => x === l).length, ms_per_token: r2(all - without) });
+      costs.push({ kernel: l, count: labels.filter((x) => x === l).length, ms_per_token: r2(all - without) });
     }
     ex.reset();
-    return { dispatches: prog.length, gpu_ms_per_token: r2(all), kernels: kernels.sort((a, b) => b.ms_per_token - a.ms_per_token) };
+    return {
+      dispatches: prog.length,
+      gpu_ms_per_token: r2(all),
+      kernels: costs.toSorted((a, b) => b.ms_per_token - a.ms_per_token),
+    };
   }
 
   // The first GPU run after a load is slow (~0.5 s for a 1B model, once: the weights' first touch?), so pay it here,
@@ -315,11 +414,24 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     const c = new Uint8Array(Uint32Array.from(S.context).buffer);
     u8(ex.inbuf(c.length), c.length).set(c);
     if (ex.load() < 0) throw new Error("snapshot: its context is longer than this runtime's");
-    for (const [i, [b]] of kv().entries()) device.queue.writeBuffer(bufs[b]!, 0, new Uint8Array(await S.parts[i]!.arrayBuffer()));
+    for (const [i, [b]] of kv().entries())
+      device.queue.writeBuffer(bufs[b]!, 0, new Uint8Array(await S.parts[i]!.arrayBuffer()));
     await device.queue.onSubmittedWorkDone();
   }
 
-  return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, profile, app: S?.app as any, meta, device, model, quant };
+  return {
+    generate,
+    tokenize,
+    reset: () => ex.reset(),
+    seed: (s: number) => ex.seed(s),
+    snapshot,
+    profile,
+    app: S?.app as any,
+    meta,
+    device,
+    model,
+    quant,
+  };
 }
 
 // Files from huggingface.co stay in the browser's Cache API: a model downloads once. (A dev server's mirror caches
@@ -327,7 +439,8 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
 const CACHE = "ullm-hf";
 async function cached(url: string) {
   if (!url.startsWith("https://huggingface.co/") || !self.caches) return fetch(url);
-  const c = await caches.open(CACHE), hit = await c.match(url);
+  const c = await caches.open(CACHE),
+    hit = await c.match(url);
   if (hit) return hit;
   const r = await fetch(url);
   if (!r.ok || !r.body) return r;
@@ -339,14 +452,23 @@ async function cached(url: string) {
 /** Models whose files are all in the browser's cache: they load without a download. */
 export async function cachedModels() {
   if (!self.caches) return [];
-  const c = await caches.open(CACHE), out: { id: string; gb: number; config: Record<string, any> }[] = [];
+  const c = await caches.open(CACHE),
+    out: { id: string; gb: number; config: Record<string, any> }[] = [];
   for (const { url } of await c.keys()) {
     const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/main\/config\.json$/);
     if (!m) continue;
-    const base = url.slice(0, -"/config.json".length), index = await c.match(`${base}/model.safetensors.index.json`);
-    const shards = index ? [...new Set(Object.values((await index.json()).weight_map as Record<string, string>))] : ["model.safetensors"];
+    const base = url.slice(0, -"/config.json".length),
+      index = await c.match(`${base}/model.safetensors.index.json`);
+    const shards = index
+      ? [...new Set(Object.values((await index.json()).weight_map as Record<string, string>))]
+      : ["model.safetensors"];
     const rs = await Promise.all(shards.map((f) => c.match(`${base}/${f}`)));
-    if (rs.every(Boolean)) out.push({ id: m[1]!, gb: rs.reduce((a, r) => a + +(r!.headers.get("content-length") ?? 0), 0) / 1e9, config: await (await c.match(url))!.json() });
+    if (rs.every(Boolean))
+      out.push({
+        id: m[1]!,
+        gb: rs.reduce((a, r) => a + +(r!.headers.get("content-length") ?? 0), 0) / 1e9,
+        config: await (await c.match(url))!.json(),
+      });
   }
   return out;
 }
@@ -356,26 +478,32 @@ export async function cachedModels() {
 async function fetchModel(base: string) {
   const get = (f: string) => cached(`${base}/${f}`);
   const files: File[] = [];
-  await Promise.all(SMALL.map(async (name) => {
-    const r = await get(name);
-    if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()) });
-  }));
+  await Promise.all(
+    SMALL.map(async (name) => {
+      const r = await get(name);
+      if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()) });
+    }),
+  );
   const named = (n: string) => files.find((f) => f.name === n);
   if (!named("config.json")) throw new Error(`no config.json at ${base} (wrong repo id, or gated?)`);
 
   const index = named("model.safetensors.index.json");
-  const shards: string[] = index ? [...new Set(Object.values(JSON.parse(dec.decode(index.bytes)).weight_map as Record<string, string>))] : ["model.safetensors"];
-  await Promise.all(shards.map(async (name) => {
-    const r = await get(name);
-    if (!r.ok || !r.body) throw new Error(`${name}: ${r.status}`);
-    const s = stream(r.body);
-    const n8 = (await s.take(8))!;
-    const head = (await s.take(Number(new DataView(n8.buffer).getBigUint64(0, true))))!;
-    const bytes = new Uint8Array(8 + head.length);
-    bytes.set(n8);
-    bytes.set(head, 8);
-    files.push({ name, bytes, s, uploads: [], size: +(r.headers.get("content-length") ?? 0) });
-  }));
+  const shards: string[] = index
+    ? [...new Set(Object.values(JSON.parse(dec.decode(index.bytes)).weight_map as Record<string, string>))]
+    : ["model.safetensors"];
+  await Promise.all(
+    shards.map(async (name) => {
+      const r = await get(name);
+      if (!r.ok || !r.body) throw new Error(`${name}: ${r.status}`);
+      const s = stream(r.body);
+      const n8 = (await s.take(8))!;
+      const head = (await s.take(Number(new DataView(n8.buffer).getBigUint64(0, true))))!;
+      const bytes = new Uint8Array(8 + head.length);
+      bytes.set(n8);
+      bytes.set(head, 8);
+      files.push({ name, bytes, s, uploads: [], size: +(r.headers.get("content-length") ?? 0) });
+    }),
+  );
   return files;
 }
 
@@ -392,6 +520,8 @@ async function unpack(blob: Blob) {
   return S;
 }
 
+const r2 = (x: number) => Math.round(x * 100) / 100;
+
 function pad4(a: Uint8Array<ArrayBuffer>) {
   const p = new Uint8Array(Math.ceil(a.length / 4) * 4);
   p.set(a);
@@ -402,20 +532,23 @@ function pad4(a: Uint8Array<ArrayBuffer>) {
 type Stream = ReturnType<typeof stream>;
 function stream(body: ReadableStream<Uint8Array>) {
   const r = body.getReader();
-  let cur: Uint8Array = new Uint8Array(0), at = 0;
+  let cur: Uint8Array = new Uint8Array(0),
+    at = 0;
   const s = {
     pos: 0,
     async take(n: number, keep = true) {
       const out = keep ? new Uint8Array(n) : null;
-      for (let got = 0; got < n; ) {
+      for (let got = 0; got < n;) {
         if (at === cur.length) {
           const { done, value } = await r.read();
           if (done) throw new Error("weights: unexpected end of file");
-          (cur = value), (at = 0);
+          cur = value;
+          at = 0;
         }
         const k = Math.min(n - got, cur.length - at);
         out?.set(cur.subarray(at, at + k), got);
-        (at += k), (got += k);
+        at += k;
+        got += k;
       }
       s.pos += n;
       return out;

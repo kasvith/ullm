@@ -1,5 +1,7 @@
 # ullm
 
+By [Kasun Vithanage](https://kasvith.me). Live at [ullm.kasvith.me](https://ullm.kasvith.me).
+
 LLM inference in the browser: a Rust runtime compiled to WebAssembly that drives WebGPU directly.
 The JavaScript host is a thin syscall layer (files, GPU buffers and kernels, regex); the model code,
 tokenizer and sampler live in wasm. Models load straight from Hugging Face safetensors, once: the

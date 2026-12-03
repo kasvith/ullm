@@ -20,7 +20,10 @@ const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/ullm.wasm`;
 
 // null when the build succeeded, else cargo's errors
 function cargo() {
-  const b = spawnSync("cargo", ["build", "--release", "--target", "wasm32-unknown-unknown"], { cwd: `${root}/runtime`, encoding: "utf8" });
+  const b = spawnSync("cargo", ["build", "--release", "--target", "wasm32-unknown-unknown"], {
+    cwd: `${root}/runtime`,
+    encoding: "utf8",
+  });
   return b.status === 0 ? null : b.stderr || String(b.error);
 }
 
@@ -42,7 +45,7 @@ async function hf(path: string, res: ServerResponse) {
   if (existsSync(`${local}.404`)) return send(res, 404, "not found"); // optional files most repos lack
   const up = await fetch(`https://huggingface.co/${repo}/resolve/main/${name}`);
   await mkdir(dirname(local), { recursive: true });
-  if (up.status === 404) return await writeFile(`${local}.404`, ""), send(res, 404, "not found");
+  if (up.status === 404) return (await writeFile(`${local}.404`, ""), send(res, 404, "not found"));
   if (!up.ok || !up.body) return send(res, up.status, await up.text());
   // ponytail: two concurrent first-time requests for one file both write .part; single-user dev server
   const [save, client] = up.body.tee();
@@ -55,15 +58,23 @@ async function hf(path: string, res: ServerResponse) {
 }
 
 async function downloaded() {
-  const hf = `${root}/models/hf`, repos = [];
-  for (const org of await readdir(hf).catch(() => []))
-    for (const name of await readdir(`${hf}/${org}`).catch(() => [])) {
-      const dir = `${hf}/${org}/${name}`, json = (f: string) => readFile(`${dir}/${f}`, "utf8").then(JSON.parse, () => null);
+  const mirror = `${root}/models/hf`,
+    repos = [];
+  for (const org of await readdir(mirror).catch(() => []))
+    for (const name of await readdir(`${mirror}/${org}`).catch(() => [])) {
+      const dir = `${mirror}/${org}/${name}`,
+        json = (f: string) => readFile(`${dir}/${f}`, "utf8").then(JSON.parse, () => null);
       const [config, index] = await Promise.all([json("config.json"), json("model.safetensors.index.json")]);
-      const shards: string[] = index ? [...new Set(Object.values(index.weight_map as Record<string, string>))] : ["model.safetensors"];
+      const shards: string[] = index
+        ? [...new Set(Object.values(index.weight_map as Record<string, string>))]
+        : ["model.safetensors"];
       if (!config || !shards.every((s) => existsSync(`${dir}/${s}`))) continue; // not a model, or still downloading
       const gb = shards.reduce((a, s) => a + statSync(`${dir}/${s}`).size, 0) / 1e9;
-      repos.push({ id: `${org}/${name}`, gb, config: { model_type: config.model_type, architectures: config.architectures } });
+      repos.push({
+        id: `${org}/${name}`,
+        gb,
+        config: { model_type: config.model_type, architectures: config.architectures },
+      });
     }
   return repos;
 }
@@ -72,12 +83,21 @@ export function ullm(): Plugin {
   return {
     name: "ullm",
     configureServer(server) {
+      // oxlint-disable-next-line oxc/no-async-endpoint-handlers -- every await is inside the try below
       server.middlewares.use(async (req, res, next) => {
-        const url = new URL(req.url!, "http://localhost"), path = url.pathname;
+        const url = new URL(req.url!, "http://localhost"),
+          path = url.pathname;
         try {
           if (path === "/check") return res.writeHead(302, { location: `/check/${url.search}` }).end();
-          if (path === "/check/refs.json") return send(res, 200, JSON.stringify((await readdir(`${root}/check/refs`)).filter((f) => f.endsWith(".json"))), "application/json");
-          if (path === "/hf/downloaded.json") return send(res, 200, JSON.stringify(await downloaded()), "application/json");
+          if (path === "/check/refs.json")
+            return send(
+              res,
+              200,
+              JSON.stringify((await readdir(`${root}/check/refs`)).filter((f) => f.endsWith(".json"))),
+              "application/json",
+            );
+          if (path === "/hf/downloaded.json")
+            return send(res, 200, JSON.stringify(await downloaded()), "application/json");
           if (path.startsWith("/hf/")) return await hf(path, res);
           if (path === "/ullm.wasm") {
             const err = cargo();
