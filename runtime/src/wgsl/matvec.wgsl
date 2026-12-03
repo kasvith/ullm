@@ -4,11 +4,11 @@
 // NORM: times the norm weights, its squares summed on the way; the RMS scale lands on the reduced dot product. Then
 // times xsc, the pre-scaling dotq expects. Stored transposed (vec4 j of chunk i at j * TQ + i), so a row's lanes read
 // consecutive vec4s.
-// LPR lanes per row, 16-byte weight loads; 2D grid past 65535 workgroups. A row's lanes are summed by lanesum (with
+// WG threads (gate/up: 128), LPR lanes per row, 16-byte weight loads; 2D grid past 65535 workgroups. A row's lanes are summed by lanesum (with
 // subgroups: a shuffle butterfly over SEG = LPR lanes, which a subgroup holds as consecutive invocations), then per
 // SEG lanes in the epilogue (without: SEG = 1).
 // AM (lm_head): each workgroup's largest row, as (value bits, index; the last on ties), goes to amax, for argmax.
-// consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, LPR, SEG, ADD, GLU, NORM, EPS, AM.
+// consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, WG, LPR, SEG, ADD, GLU, NORM, EPS, AM.
 // prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum, amax
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
@@ -16,19 +16,19 @@
 alias XS = array<vec4f, PER / 4u>; // x for one chunk
 const P4 = PER / 4u;
 var<workgroup> xw: array<vec4f, TQ * P4>;
-var<workgroup> red: array<vec3f, 256 / SEG>; // per SEG lanes: dot, up dot, sum of squares
-var<workgroup> am: array<vec2u, 256 / LPR>;   // AM: each row's (value bits, index)
+var<workgroup> red: array<vec3f, WG / SEG>; // per SEG lanes: dot, up dot, sum of squares
+var<workgroup> am: array<vec2u, WG / LPR>;   // AM: each row's (value bits, index)
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(WG)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   let lane = t % LPR;
-  let r = (wg.x + wg.y * 65535u) * (256u / LPR) + t / LPR;
+  let r = (wg.x + wg.y * 65535u) * (WG / LPR) + t / LPR;
   let row = min(r, ROWS - 1u) * CQ; // rows past the end: computed, never written
   var s = vec3f(0.0);
   for (var c0 = 0u; c0 < CQ; c0 += TQ) {
     let tq = min(TQ, CQ - c0);
     if (c0 > 0u) { workgroupBarrier(); }
-    for (var v = t; v < tq * P4; v += 256u) {
+    for (var v = t; v < tq * P4; v += WG) {
       let xv = x[c0 * P4 + v];
       if (NORM) { s.z += dot(xv, xv); }
       xw[(v % P4) * TQ + v / P4] = xv * nw(c0 * P4 + v) * xsc(v % P4);
@@ -52,7 +52,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       for (var g = t / SEG; g < (t + LPR) / SEG; g++) { v += red[g].xy; }
       if (NORM) {
         var ss = 0.0;
-        for (var g = 0u; g < 256u / SEG; g++) { ss += red[g].z; } // every thread's share of x
+        for (var g = 0u; g < WG / SEG; g++) { ss += red[g].z; } // every thread's share of x
         v *= inverseSqrt(ss / f32(COLS) + EPS);
       }
       if (GLU) { out = act(v.x) * v.y; } else if (ADD) { out = y[r] + (v.x + bias(r)); } else { out = act(v.x + bias(r)); }
@@ -64,7 +64,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     workgroupBarrier();
     if (t == 0u) {
       var best = am[0];
-      for (var i = 1u; i < 256u / LPR; i++) {
+      for (var i = 1u; i < WG / LPR; i++) {
         if (bitcast<f32>(am[i].x) >= bitcast<f32>(best.x)) { best = am[i]; }
       }
       amax(wg.x + wg.y * 65535u, best);

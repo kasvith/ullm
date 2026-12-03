@@ -280,9 +280,12 @@ impl Rt {
             "const SEG = 1u;\nfn lanesum(v: vec3f) -> vec3f { return v; }".into()
         };
         let tq = (cols / w.quad.per).min(2048 / w.quad.per); // x tiles: 8 KB
-        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}\nfn xsc(j: u32) -> vec4f {{ return {}; }}", w.quad.dotq, w.quad.xsc));
-        let wgs = rows.div_ceil(256 / lpr);
-        assert!(am.is_none() || 256 / lpr == 32, "matvec: lm_head's argmax parts are per 32 rows");
+        // workgroup size: gate/up runs best at 128 (GPU ms per token, M1 Pro, Qwen2.5-0.5B: q4 1.13 -> 1.08, q8 1.63 ->
+        // 1.56, bf16 2.45 -> 2.41; Llama-3.2-1B q4 the same), the rest at 256
+        let wg = if up.is_some() { 128 } else { 256 };
+        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const WG = {wg}u; const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}\nfn xsc(j: u32) -> vec4f {{ return {}; }}", w.quad.dotq, w.quad.xsc));
+        let wgs = rows.div_ceil(wg / lpr);
+        assert!(am.is_none() || wg / lpr == 32, "matvec: lm_head's argmax parts are per 32 rows");
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }
     // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows]), per program (PRE): as matmul.wgsl's
