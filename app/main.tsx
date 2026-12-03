@@ -21,5 +21,8 @@ if (vv) {
   fit();
 }
 
+// offline after one visit (sw.ts). Not under the dev server: it would cache Vite's modules
+if (import.meta.env.PROD) navigator.serviceWorker?.register("/sw.js");
+
 // no StrictMode: it would boot the runtime twice in development
 createRoot(document.getElementById("root")!).render(<App />);

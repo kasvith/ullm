@@ -4,8 +4,9 @@
 //  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
 //  /check/refs.json   the reference files the check page compares against
 //  /check             -> /check/ (the check page)
-// `vite build` emits ullm.wasm next to the app.
+// `vite build` emits ullm.wasm next to the app, and sw.js (app/sw.ts).
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
@@ -13,7 +14,7 @@ import { dirname } from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeStream } from "node:stream/web"; // fetch bodies are these; the DOM typings just spell them differently
 import { pipeline } from "node:stream/promises";
-import type { Plugin } from "vite";
+import { type Plugin, transformWithOxc } from "vite";
 
 const root = import.meta.dirname;
 const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/ullm.wasm`;
@@ -109,10 +110,31 @@ export function ullm(): Plugin {
         next();
       });
     },
-    async generateBundle() {
-      const err = cargo();
-      if (err) this.error(err);
-      this.emitFile({ type: "asset", fileName: "ullm.wasm", source: await readFile(wasm) });
+    generateBundle: {
+      order: "post", // after index.html is in the bundle
+      async handler(_, bundle) {
+        const err = cargo();
+        if (err) this.error(err);
+        const bin = await readFile(wasm);
+        this.emitFile({ type: "asset", fileName: "ullm.wasm", source: bin });
+        // the service worker: precaches the app (index.html, assets/, ullm.wasm, the favicon) in a cache named for it
+        const app = Object.values(bundle).filter(
+          (f) => f.fileName === "index.html" || f.fileName.startsWith("assets/"),
+        );
+        const hash = createHash("sha256").update(bin);
+        for (const f of app) hash.update(f.type === "chunk" ? f.code : f.source);
+        const files = [
+          ...app.map((f) => (f.fileName === "index.html" ? "/" : `/${f.fileName}`)),
+          "/ullm.wasm",
+          "/favicon.svg",
+        ];
+        const sw = await transformWithOxc(await readFile(`${root}/app/sw.ts`, "utf8"), "sw.ts");
+        this.emitFile({
+          type: "asset",
+          fileName: "sw.js",
+          source: `const FILES = ${JSON.stringify(files)}, CACHE = "ullm-app-${hash.digest("hex").slice(0, 16)}";\n${sw.code}`,
+        });
+      },
     },
   };
 }
