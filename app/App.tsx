@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
+import { Textarea } from "@/components/ui/textarea";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
 import { NoGpu } from "./NoGpu.tsx";
@@ -77,6 +78,7 @@ export function App() {
   const [draft, setDraft] = useState("");
   const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, 0));
   const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), 256));
+  const [system, setSystem] = useState(() => localStorage.getItem("ullm.system") ?? "");
   const log = useRef<HTMLElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
     file = useRef<HTMLInputElement>(null),
@@ -85,7 +87,11 @@ export function App() {
 
   // Prompt = the model's own chat template over the whole conversation; the runtime reuses KV for the shared prefix.
   const template = useMemo(() => llm && chatTemplate(llm.meta), [llm]);
-  const prompt = (convo: Turn[]) => (template ? template(plain(convo)) : convo.map((m) => m.content).join("")); // base model: plain continuation
+  // the system prompt goes first; a base model (no template) gets plain continuation, without it
+  const prompt = (convo: Turn[]) =>
+    template
+      ? template([...(system.trim() ? [{ role: "system", content: system.trim() } as const] : []), ...plain(convo)])
+      : convo.map((m) => m.content).join("");
 
   // boot a model in this page: on load, for another model or weights (the conversation carries over: every reply
   // prefills it in full), or from a saved file
@@ -168,7 +174,8 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("ullm.temp", String(temp));
     localStorage.setItem("ullm.max", String(max));
-  }, [temp, max]);
+    localStorage.setItem("ullm.system", system);
+  }, [temp, max, system]);
   // oxlint-disable-next-line react/exhaustive-effect-dependencies -- follow the log as turns and the reply grow
   useEffect(() => void (log.current && (log.current.scrollTop = log.current.scrollHeight)), [turns, reply]);
 
@@ -473,7 +480,14 @@ export function App() {
                 }}
               />
               <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
-                <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
+                <Settings
+                  temp={temp}
+                  max={max}
+                  system={system}
+                  setTemp={setTemp}
+                  setMax={setMax}
+                  setSystem={setSystem}
+                />
                 <Button
                   // while a reply is written, Send is Stop (same size, so nothing moves)
                   type={writing ? "button" : "submit"}
@@ -620,13 +634,17 @@ function Weights({
 function Settings({
   temp,
   max,
+  system,
   setTemp,
   setMax,
+  setSystem,
 }: {
   temp: number;
   max: number;
+  system: string;
   setTemp: (t: number) => void;
   setMax: (n: number) => void;
+  setSystem: (s: string) => void;
 }) {
   const t = String(temp);
   return (
@@ -635,7 +653,7 @@ function Settings({
         <Button
           type="button"
           variant="ghost"
-          aria-label={`Reply settings: temperature ${t}, up to ${max} tokens`}
+          aria-label={`Reply settings: temperature ${t}, up to ${max} tokens${system.trim() ? ", a system prompt" : ""}`}
           className="h-11 gap-2.5 rounded-[10px] px-3 text-xs font-normal text-soft hover:bg-secondary narrow:order-1 narrow:size-11 narrow:p-0 dark:hover:bg-secondary"
         >
           <SlidersHorizontal className="size-[18px] narrow:size-5" />
@@ -675,6 +693,19 @@ function Settings({
           <Segmented options={LENGTHS} value={max} label={String} onPick={setMax} />
           <p className="leading-relaxed text-muted-foreground">A token is about three quarters of a word.</p>
         </fieldset>
+        <div className="flex flex-col gap-3">
+          <span className="font-semibold">System prompt</span>
+          <Textarea
+            aria-label="System prompt"
+            placeholder="Answer in one short paragraph."
+            value={system}
+            onChange={(e) => setSystem(e.target.value)}
+            className="max-h-40 min-h-[calc(3lh+1rem)] resize-none rounded-lg bg-background text-xs leading-relaxed md:text-xs narrow:text-base dark:bg-background"
+          />
+          <p className="leading-relaxed text-muted-foreground">
+            Goes before the conversation, to set how the model replies. Empty: the model's own default.
+          </p>
+        </div>
       </PopoverContent>
     </Popover>
   );
