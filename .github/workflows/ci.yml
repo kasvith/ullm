@@ -14,7 +14,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: rustup toolchain install
         working-directory: runtime
       - uses: Swatinem/rust-cache@v2 # ~/.cargo and runtime/target, between runs
