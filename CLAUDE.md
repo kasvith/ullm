@@ -92,4 +92,8 @@ variants), sometimes a kernel, `ModelPicker.tsx`'s `TYPES`, and a new ref in `ch
 - Use Bun, not npm or node. Write TypeScript only, no `.js` files. Lint with oxlint and format with oxfmt
   (120 columns; Markdown, JSON, CSS, HTML and YAML are not formatted).
 - Never commit `models/`, `runtime/target/`, `dist/` or snapshot files (`*.ullm`). The repo is public.
+- Parallel agents work in Claude Code's own worktrees (the Agent tool's `isolation: "worktree"`), never in git
+  worktrees made by hand beside the repo. A new worktree has no `models/` or `node_modules/`: symlink the main
+  checkout's `models/` into it and run `bun install`. Give each agent its own dev-server port
+  (`bun --bun vite --port <n>`).
 - Each file opens with a plain-English comment on what it is and how it fits. Keep those current when behavior changes.
