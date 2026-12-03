@@ -553,10 +553,19 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         "fn tmax(v: f32, t: u32) -> f32 { red[t] = v; workgroupBarrier(); var a = red[t & ~7u]; for (var k = 1u; k < 8u; k++) { a = max(a, red[(t & ~7u) + k]); } return a; }\n\
          fn tsum(v: f32, t: u32) -> f32 { red[t] = v; workgroupBarrier(); var a = 0.0; for (var k = 0u; k < 8u; k++) { a += red[(t & ~7u) + k]; } return a; }"
     };
-    // decode attention: each head's positions in up to `splits` workgroups (attn.wgsl), then attnmerge
-    let splits = (256 / nh).clamp(2, 32);
+    // decode attention: each kv head's positions in up to `splits` workgroups of at least PMIN (attn.wgsl), then
+    // attnmerge. TP: positions per tile, as many as 16 KB of workgroup memory takes (twice that ran 30% slower: fewer
+    // workgroups fit a core). M1 Pro, q4: PMIN 64 beat 32 (Llama-3.2-1B at 1500: 0.70 vs 0.86 ms); up to 128 splits
+    // of 16 and 32 of 64 were no faster than 64 of 64.
+    let grp = nh / nkv;
+    assert!(grp * hd <= 1024 && hd % 8 == 0 && half % 4 == 0, "attn: {grp} q heads of {hd} per kv head, {half} RoPE pairs");
+    assert!((grp + 1) * (hd / 4 - half / 4) <= 256, "attn: prep wants a thread per block of 4 dims");
+    let splits = (256 / nkv).clamp(2, 64);
+    let pmin = 64;
+    let tp = ((16384 - 8196 - 8 * 2048 / hd - 4 * (grp + 1) * (hd + 4)) / (4 * grp)).min(256);
+    let dec = format!("const S = {splits}u; const PMIN = {pmin}u; const TP = {tp}u;");
     let part = buf(nh * splits * (hd / 4 + 1) * 16);
-    let k_merge = r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; const S = {splits}u;"));
+    let k_merge = r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; {dec}"));
     // RMSNorm, or LayerNorm with bias nb, of x's one row (decode) or each row of a chunk (pre)
     let norm = |r: &mut Rt, nw: W, nb: Option<W>, src: u32, dst: u32, pre: bool| {
         let lnh = match nb {
@@ -615,10 +624,10 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
             x
         };
         r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const S = {splits}u;\n{}", qkn(6)));
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} {dec}\n{}", qkn(6)));
         let bg = r.bind(k_attn, &[vec![p, rope_tab, qkv, kc, vc, part], qk_bufs.clone()].concat());
-        r.prog.push([bg, nh, 1, splits]);
-        r.op(k_merge, &[part, att], nh, 1);
+        r.prog.push([bg, nkv, 1, splits]);
+        r.op(k_merge, &[p, part, att], nh, 1);
         if !ln {
             r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
         }
