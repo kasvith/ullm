@@ -1,6 +1,8 @@
 // /check?model=<org>/<repo>: tokenizer + greedy generation vs check/refs/<org>__<repo>.json (from check/ref.py)
 // /check: every ref, one model per iframe (each gets a fresh GPU device)
 // Also: snapshot mid-generation, resume in a worker, and the tokens must equal one uninterrupted run.
+// ?quant=8 or 4: the models quantized. They can't match transformers token for token, so generation is checked by
+// teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
 import type { Request } from "../host/worker.ts";
@@ -9,7 +11,10 @@ type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: stri
 type Ref = { messages: Message[]; prompt: string; prompt_ids: number[]; toks: [string, number[]][]; gen_ids: number[]; text: string | null; long?: Gen };
 type Result = Record<string, any> & { model: string; pass: boolean };
 
-const model = new URLSearchParams(location.search).get("model");
+const q = new URLSearchParams(location.search), model = q.get("model"), quant = +(q.get("quant") ?? 0) as 0 | 4 | 8;
+// What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
+// which 4 bits are too few for). A broken one gets near 0.
+const AGREE = { 8: 0.9, 4: 0.5 };
 const out = document.getElementById("out")!;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
@@ -26,7 +31,7 @@ if (model) {
     out.textContent = rows.concat(`${m} …`).join("\n");
     const frame = document.body.appendChild(document.createElement("iframe"));
     frame.hidden = true;
-    frame.src = `/check/?model=${m}`;
+    frame.src = `/check/?model=${m}${quant ? `&quant=${quant}` : ""}`;
     const r = await new Promise<Result>((done) => {
       const t = setInterval(() => {
         const o = frame.contentDocument?.getElementById("out");
@@ -35,7 +40,7 @@ if (model) {
     });
     frame.remove();
     pass &&= r.pass;
-    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} long=${r.long_match} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
+    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
   }
   out.className = pass ? "ok" : "bad";
   out.textContent = rows.join("\n");
@@ -46,7 +51,7 @@ async function check(model: string): Promise<Result> {
   try {
     const ref: Ref = await (await fetch(`/check/refs/${model.replace("/", "__")}.json`)).json();
     let t = performance.now();
-    const llm = await boot({ model, hf: "/hf" });
+    const llm = await boot({ model, hf: "/hf", quant });
     res.load_s = sec(t);
     res.tok_fail = ref.toks.filter(([s, ids]) => !same(llm.tokenize(s), ids)).map(([s, ids]) => ({ s, got: llm.tokenize(s), want: ids }));
     res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
@@ -62,13 +67,26 @@ async function check(model: string): Promise<Result> {
       let k = 0;
       while (k < ids.length && ids[k] === ref.gen_ids[k]) k++;
       res.gen_match = `${k}/${ref.gen_ids.length}`; // eos is never emitted by generate(), so it can be one short
-      res.gen_ok = k === ref.gen_ids.length || (k === ids.length && k === ref.gen_ids.length - 1);
+      res.gen_ok = quant ? undefined : k === ref.gen_ids.length || (k === ids.length && k === ref.gen_ids.length - 1);
       res.text = text;
       if (!res.gen_ok) res.want = ref.text;
       res.prefill_ms = Math.round(first - t);
       res.decode_tok_s = +((n - 1) / ((end - first) / 1e3)).toFixed(1);
     }
-    if (ref.long) {
+    if (quant && ref.text != null) {
+      // each step adds one reference token, so it's one decode step (KV for the rest is reused); no pick = eos
+      const ended = ref.gen_ids.length < 48; // ref.py's max_new_tokens: shorter means it ended with eos
+      let agree = 0;
+      for (let k = 0; k < ref.gen_ids.length; k++) {
+        const got: number[] = [];
+        for await (const _ of llm.generate([...ref.prompt_ids, ...ref.gen_ids.slice(0, k)], { max: 1, ids: got }));
+        agree += got.length ? +(got[0] === ref.gen_ids[k]) : +(ended && k === ref.gen_ids.length - 1);
+      }
+      res.agree = +(agree / ref.gen_ids.length).toFixed(2);
+      res.agree_ok = res.agree >= AGREE[quant];
+      llm.reset();
+    }
+    if (ref.long && !quant) {
       // several prefill chunks: later chunks attend to the cache earlier ones wrote
       const ids: number[] = [];
       llm.reset();
@@ -79,7 +97,7 @@ async function check(model: string): Promise<Result> {
       res.long_ok = same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) && (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
     }
     Object.assign(res, await snapshotRoundTrip(llm, ref.prompt));
-    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.long_ok !== false && res.snap_ok;
+    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.long_ok !== false && res.agree_ok !== false && res.snap_ok;
   } catch (e) {
     res.error = String((e as Error).stack ?? e);
   }
@@ -99,14 +117,14 @@ async function snapshotRoundTrip(llm: Runtime, prompt: string) {
   const head = await run(8);
   let t = performance.now();
   const snap = await llm.snapshot();
-  const r: Record<string, unknown> = { snap_s: sec(t), snap_mb: Math.round(snap.size / 1e6) };
+  const r: Record<string, unknown> = { snap_s: sec(t), snap_mb: +(snap.size / 1e6).toFixed(1) };
   const w = new Worker(new URL("../host/worker.ts", import.meta.url), { type: "module" });
   const call = (...msg: Request) => new Promise<any>((ok, bad) => {
     w.onmessage = ({ data: [k, v] }) => (k === "error" ? bad(new Error(v)) : k !== "text" && ok(v));
     w.postMessage(msg);
   });
   t = performance.now();
-  await call("boot", { snap });
+  await call("boot", { snap, hf: "/hf" });
   r.resume_s = sec(t);
   const tail: number[] = await call("generate", null, { temp: 0.8, max: 16 });
   w.terminate();

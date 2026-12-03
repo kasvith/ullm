@@ -8,6 +8,12 @@ import { cn } from "cn";
 import { ModelPicker } from "./ModelPicker.tsx";
 
 const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
+const params = new URLSearchParams(location.search);
+// how weights are stored on the GPU: 8-bit matches the original weights' greedy output on every reference model and
+// is faster; 4-bit is half that again, a little less exact (and too coarse for the smallest models)
+const QUANTS = { 8: "8-bit", 4: "4-bit", 0: "16-bit" } as const;
+type Quant = 0 | 4 | 8;
+const QUANT = (Number(params.get("quant") ?? 8) in QUANTS ? Number(params.get("quant") ?? 8) : 8) as Quant;
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
 const repoName = (id: string) => id.split("/").pop()!;
@@ -21,7 +27,8 @@ declare global {
 }
 
 export function App() {
-  const [model, setModel] = useState(() => new URLSearchParams(location.search).get("model") ?? DEFAULT_MODEL);
+  const [model, setModel] = useState(() => params.get("model") ?? DEFAULT_MODEL);
+  const [quant, setQuant] = useState<Quant>(QUANT);
   const [llm, setLlm] = useState<Runtime | null>(null);
   const [failed, setFailed] = useState<string | null>(null); // why the first load failed
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -48,10 +55,11 @@ export function App() {
       next = await boot({
         model,
         hf: import.meta.env.DEV ? "/hf" : undefined, // dev: the dev server's mirror of huggingface.co
+        quant,
         snap,
         onProgress: (_, got, total) => {
           setProgress(got / total);
-          setStatus({ text: `${snap ? "Restoring" : "Loading weights"}: ${mb(got)} / ${mb(total)} MB` });
+          setStatus({ text: `${snap ? "Resuming" : "Loading weights"}: ${mb(got)} / ${mb(total)} MB` });
         },
       });
     } catch (e) {
@@ -63,7 +71,8 @@ export function App() {
     llm?.device.destroy();
     window.llm = next;
     setLlm(next);
-    setModel(next.app?.model ?? model);
+    setModel(next.model);
+    setQuant(next.quant as Quant);
     setTurns(next.app?.messages ?? []);
     setProgress(null);
     setStatus({ text: `${snap ? "Resumed" : "Loaded"} in ${since(t0)}s` });
@@ -105,11 +114,11 @@ export function App() {
     if (!llm) return;
     setBusy(true);
     setStatus({ text: "Saving…" });
-    const blob = await llm.snapshot({ model, messages: plain(turns) });
+    const blob = await llm.snapshot({ messages: plain(turns) });
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `${repoName(model)}.ullm` });
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60e3); // the download reads it after click() returns
-    setStatus({ text: `Saved ${mb(blob.size)} MB` });
+    setStatus({ text: `Saved ${(blob.size / 1e6).toFixed(1)} MB` });
     setBusy(false);
   }
 
@@ -120,8 +129,8 @@ export function App() {
     <main className="mx-auto flex h-dvh max-w-[720px] flex-col px-5 max-sm:px-3">
       <header className="relative flex items-center gap-2.5 border-b py-3">
         <h1 className="mr-1 font-bold max-sm:hidden">ullm</h1>
-        <ModelPicker model={model} />
-        <Button variant="outline" size="sm" title="Save the model, its memory and this conversation to one file" disabled={busy || !llm} onClick={save}>Save</Button>
+        <ModelPicker model={model} quant={quant} />
+        <Button variant="outline" size="sm" title="Save this conversation and what the model remembers of it to a small file" disabled={busy || !llm} onClick={save}>Save</Button>
         <Button variant="outline" size="sm" title="Open a saved .ullm file" disabled={busy && !failed} onClick={() => file.current?.click()}>Resume</Button>
         <input ref={file} type="file" accept=".ullm" hidden onChange={(e) => {
           const f = e.target.files?.[0];
@@ -160,6 +169,12 @@ export function App() {
           <label className="flex items-center gap-1.5" title="Longest reply, in tokens">max
             <Input type="number" min={1} max={2048} value={max} onChange={(e) => setMax(+e.target.value)} className="h-7 w-16 px-1.5 text-xs md:text-xs" />
           </label>
+          <label className="flex items-center gap-1.5" title="How the weights are stored on your GPU: fewer bits are smaller and faster, a little less exact. Reloads the model.">weights
+            <select value={quant} disabled={busy} onChange={(e) => (location.search = `?model=${encodeURIComponent(model)}&quant=${e.target.value}`)}
+              className="h-7 rounded-md border border-input bg-transparent px-1 text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50">
+              {Object.entries(QUANTS).reverse().map(([q, name]) => <option key={q} value={q}>{name}</option>)}
+            </select>
+          </label>
           <span role="status" className={cn("ml-auto text-right", status.bad && "text-destructive")}>{status.text}</span>
         </div>
       </form>
@@ -180,7 +195,7 @@ function Note({ model, loaded, failed }: { model: string; loaded: boolean; faile
       ) : loaded ? (
         <>
           <p>{name} is running on your GPU, in this tab. Nothing you type leaves it.</p>
-          <p>Save writes the model, its memory and this conversation to one file. Resume picks up from one.</p>
+          <p>Save keeps this conversation, and what the model remembers of it, in a file of a few MB. Resume picks it up again.</p>
         </>
       ) : <p>Loading {name}…</p>}
     </div>

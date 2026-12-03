@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn gpu_buf(size: f64) -> u32;
     fn gpu_write(b: u32, off: u32, p: *const u8, n: usize);
     fn gpu_upload(b: u32, f: u32, off: f64, n: f64, dst: f64);
+    fn gpu_convert(k: u32, b: u32, f: u32, off: f64, n: f64, g: f64, gb: u32, qoff: f64);
     fn gpu_kernel(p: *const u8, n: usize) -> u32;
     fn gpu_bind(k: u32, bufs: *const u32, n: usize) -> u32;
     fn gpu_run(prog: *const u32, n: usize);
@@ -72,26 +73,51 @@ fn dtype_wgsl(dtype: &str) -> &'static str {
     }
 }
 
-// 16-byte weight loads (vec4u): PER weights each; unq(w, j) = weight j of one. dotq(w, i) = w . x[i*PER ..][..PER]
-// for matvec (xv(j): vec4 j of x).
+// 16-byte weight loads (vec4u), PER weights each: unq(w, j) = weight j of one, dotq(w, xs) = its dot product with
+// the x it multiplies (matvec's XS: PER / 4 vec4s). Both still to be multiplied by the chunk's scale: `scale`, an expression in chunk
+// index k of buffer B. Quantized (Q8, Q4): a chunk is one group, its f16 scale after the QOFF chunks (quant.wgsl).
+#[derive(Clone, Copy)]
+struct Quad {
+    per: u32,
+    unq: &'static str,
+    dotq: &'static str,
+    scale: &'static str,
+}
 fn dtype_quad(dtype: &str) -> Quad {
+    let raw = |per, unq, dotq| Quad { per, unq, dotq, scale: "1.0" };
     match dtype {
-        "BF16" => (
+        "BF16" => raw(
+            8,
             "const PER = 8u;\nfn unq(w: vec4u, j: u32) -> f32 { let u = w[j / 2u]; return bitcast<f32>(select(u << 16u, u & 0xffff0000u, (j & 1u) == 1u)); }",
             "fn bf(w: u32) -> vec2f { return vec2f(bitcast<f32>(w << 16u), bitcast<f32>(w & 0xffff0000u)); }\n\
-             fn dotq(w: vec4u, i: u32) -> f32 { return dot(vec4f(bf(w.x), bf(w.y)), xv(2u * i)) + dot(vec4f(bf(w.z), bf(w.w)), xv(2u * i + 1u)); }",
-            8,
+             fn dotq(w: vec4u, xs: XS) -> f32 { return dot(vec4f(bf(w.x), bf(w.y)), xs[0]) + dot(vec4f(bf(w.z), bf(w.w)), xs[1]); }",
         ),
-        "F16" => (
+        "F16" => raw(
+            8,
             "const PER = 8u;\nfn unq(w: vec4u, j: u32) -> f32 { return unpack2x16float(w[j / 2u])[j & 1u]; }",
-            "fn dotq(w: vec4u, i: u32) -> f32 { return dot(vec4f(unpack2x16float(w.x), unpack2x16float(w.y)), xv(2u * i)) + dot(vec4f(unpack2x16float(w.z), unpack2x16float(w.w)), xv(2u * i + 1u)); }",
-            8,
+            "fn dotq(w: vec4u, xs: XS) -> f32 { return dot(vec4f(unpack2x16float(w.x), unpack2x16float(w.y)), xs[0]) + dot(vec4f(unpack2x16float(w.z), unpack2x16float(w.w)), xs[1]); }",
         ),
-        "F32" => ("const PER = 4u;\nfn unq(w: vec4u, j: u32) -> f32 { return bitcast<f32>(w[j]); }", "fn dotq(w: vec4u, i: u32) -> f32 { return dot(bitcast<vec4f>(w), xv(i)); }", 4),
+        "F32" => raw(4, "const PER = 4u;\nfn unq(w: vec4u, j: u32) -> f32 { return bitcast<f32>(w[j]); }", "fn dotq(w: vec4u, xs: XS) -> f32 { return dot(bitcast<vec4f>(w), xs[0]); }"),
         d => panic!("weights: dtype {d} not supported"),
     }
 }
-type Quad = (&'static str, &'static str, u32);
+const QSCALE: &str = "unpack2x16float(B[QOFF + k / 8u][(k / 2u) % 4u])[k % 2u]";
+// 16 signed bytes
+const Q8: Quad = Quad {
+    per: 16,
+    unq: "const PER = 16u;\nfn unq(w: vec4u, j: u32) -> f32 { return f32(unpack4xI8(w[j / 4u])[j % 4u]); }",
+    dotq: "fn d8(u: u32, x: vec4f) -> f32 { return dot(vec4f(unpack4xI8(u)), x); }\n\
+           fn dotq(w: vec4u, xs: XS) -> f32 { return d8(w.x, xs[0]) + d8(w.y, xs[1]) + d8(w.z, xs[2]) + d8(w.w, xs[3]); }",
+    scale: QSCALE,
+};
+// 32 nibbles, 8 per u32: its bytes' low nibbles, then their high ones; stored + 8
+const Q4: Quad = Quad {
+    per: 32,
+    unq: "const PER = 32u;\nfn unq(w: vec4u, j: u32) -> f32 { let e = j % 8u; return f32((w[j / 8u] >> (8u * (e % 4u) + 4u * (e / 4u))) & 15u) - 8.0; }",
+    dotq: "fn d4(u: u32, x0: vec4f, x1: vec4f) -> f32 { return dot(vec4f(unpack4xU8(u & 0x0f0f0f0fu)) - 8.0, x0) + dot(vec4f(unpack4xU8((u >> 4u) & 0x0f0f0f0fu)) - 8.0, x1); }\n\
+           fn dotq(w: vec4u, xs: XS) -> f32 { return d4(w.x, xs[0], xs[1]) + d4(w.y, xs[2], xs[3]) + d4(w.z, xs[4], xs[5]) + d4(w.w, xs[6], xs[7]); }",
+    scale: QSCALE,
+};
 
 struct Tensor {
     file: u32,
@@ -104,8 +130,9 @@ struct Tensor {
 #[derive(Clone, Copy)]
 struct W {
     buf: u32,
-    ty: &'static str,          // dtype_wgsl prelude
-    quad: Quad,       // dtype_quad preludes, weights per 16 bytes
+    ty: &'static str, // dtype_wgsl prelude (of the files' dtype)
+    quad: Quad,       // how its 16-byte chunks are read
+    groups: u32,      // quantized: chunks (QOFF; the scales follow them), else 0
 }
 
 struct Rt {
@@ -118,6 +145,9 @@ struct Rt {
     logits: Vec<f32>,
     best_buf: u32, // argmax of the logits, computed on the GPU
     best: u32,
+    sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
+    kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f32
+    kvd: usize,
     hist: Vec<u32>, // tokens of the context; KV is computed for hist[..pos]
     pos: usize,
     ctx: usize,
@@ -133,15 +163,18 @@ const CHUNK: u32 = 128; // prefill: prompt tokens per run
 // `at` on: returns their buffers).
 #[allow(clippy::too_many_arguments)]
 fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: u32, cols: u32, add: bool, at: usize) -> (String, Vec<u32>) {
-    let (unq, _, per) = w.quad;
+    let Quad { per, unq, scale, .. } = w.quad;
     assert!(cols % per == 0, "matvec: {cols} columns, not a multiple of {per}");
     assert!(up.is_none() || bias.is_none(), "matvec: a gate/up pair with a bias");
+    assert!(w.groups == 0 || w.groups == rows * cols / per, "matvec: {rows}x{cols}, but {} groups", w.groups);
     let mut head = format!(
-        "const ROWS = {rows}u; const COLS = {cols}u; const CQ = {}u; const ADD = {add}; const GLU = {}; const NORM = {};\n{}\n{unq}\n",
+        "const ROWS = {rows}u; const COLS = {cols}u; const CQ = {}u; const QOFF = {}u; const ADD = {add}; const GLU = {}; const NORM = {};\n{}\n{unq}\nfn sw(k: u32) -> f32 {{ return {}; }}\n",
         cols / per,
+        w.groups,
         up.is_some(),
         norm.is_some(),
-        w.ty
+        w.ty,
+        scale.replace("B[", "W[")
     );
     let mut bufs = vec![];
     let mut extra = |head: &mut String, b: W, decl: &str| {
@@ -151,10 +184,14 @@ fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: 
     };
     match up {
         Some(u) => {
+            assert!(u.quad.per == per && u.groups == w.groups, "matvec: gate and up stored differently");
             extra(&mut head, u, "U: array<vec4u>");
-            head += "fn uw(i: u32) -> vec4u { return U[i]; }\nfn act(a: f32) -> f32 { return a / (1.0 + exp(-a)); }\n";
+            head += &format!(
+                "fn uw(i: u32) -> vec4u {{ return U[i]; }}\nfn su(k: u32) -> f32 {{ return {}; }}\nfn act(a: f32) -> f32 {{ return a / (1.0 + exp(-a)); }}\n",
+                u.quad.scale.replace("B[", "U[")
+            );
         }
-        None => head += "fn uw(i: u32) -> vec4u { return vec4u(0u); }\nfn act(a: f32) -> f32 { return a; }\n",
+        None => head += "fn uw(i: u32) -> vec4u { return vec4u(0u); }\nfn su(k: u32) -> f32 { return 1.0; }\nfn act(a: f32) -> f32 { return a; }\n",
     }
     match bias {
         Some(b) => {
@@ -176,6 +213,8 @@ fn mv_head(w: &W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, rows: 
 impl Rt {
     fn kernel(&mut self, src: &str, head: &str) -> u32 {
         let code = format!("{head}\n{src}");
+        let (enable, rest): (Vec<&str>, Vec<&str>) = code.lines().partition(|l| l.starts_with("enable ")); // directives go first
+        let code = [enable, rest].concat().join("\n");
         if let Some(&k) = self.kernels.get(&code) {
             return k;
         }
@@ -199,8 +238,18 @@ impl Rt {
     #[allow(clippy::too_many_arguments)]
     fn matvec(&mut self, w: W, up: Option<W>, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
         let (head, extra) = mv_head(&w, up, bias, norm, rows, cols, add, 3);
-        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}{}", w.quad.1));
-        let wgs = rows.div_ceil(4);
+        // lanes per row: enough for the row's chunks (up to 64); rows per thread: 4, fewer if that leaves few workgroups
+        // Lanes per row, rows per thread: measured on Llama-3.2-1B, M1 Pro (q4/q8/bf16 alike): 16 lanes, 2 rows beat
+        // 64 or 32 lanes and 1 or 4 rows (4: slower by half, the row arrays spill). 1 row if 2 leave few workgroups.
+        let lpr = (cols / w.quad.per).next_power_of_two().clamp(8, 16);
+        let rpt = if rows.div_ceil(2 * 256 / lpr) < 128 { 1 } else { 2 };
+        let lanesum = if self.sg >= lpr {
+            format!("enable subgroups;\nconst SEG = {lpr}u;\nfn lanesum(v: vec3f) -> vec3f {{ var a = v; for (var k = SEG / 2u; k > 0u; k >>= 1u) {{ a += subgroupShuffleXor(a, k); }} return a; }}")
+        } else {
+            "const SEG = 1u;\nfn lanesum(v: vec3f) -> vec3f { return v; }".into()
+        };
+        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const R = {rpt}u;\n{lanesum}\n{}", w.quad.dotq));
+        let wgs = rows.div_ceil(rpt * 256 / lpr);
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }
     // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows])
@@ -262,7 +311,7 @@ fn rope_table(cfg: &J, hd: u32, ctx: u32) -> Vec<f32> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn init(ctx: u32) {
+pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
     std::panic::set_hook(Box::new(|i| log(&format!("panic: {i}"))));
 
     let cfg = read_json("config.json").expect("config.json missing");
@@ -313,22 +362,48 @@ pub extern "C" fn init(ctx: u32) {
             tensors.insert(name.clone(), t);
         }
     }
-    // tensors back to back in one GPU buffer (q/k/v: one matvec); None if any is missing
-    let cat = |names: &[String]| -> Option<W> {
+    // bits (4 or 8; 0: as the files have them): matrices are stored quantized, converted on the GPU as they stream in
+    // (quant.wgsl; one kernel per width, for the dtype of the embeddings)
+    assert!(matches!(bits, 0 | 4 | 8), "quantization to {bits} bits not supported");
+    let embed_name = "model.embed_tokens.weight";
+    let mdtype = tensors.get(embed_name).expect("missing tensor model.embed_tokens.weight").dtype.clone();
+    let qkern = |b: u32| {
+        let src = format!("const GS = {}u; const Q4 = {};\n{}\n{}", if b == 4 { 32 } else { 16 }, b == 4, dtype_wgsl(&mdtype), include_str!("wgsl/quant.wgsl"));
+        unsafe { gpu_kernel(src.as_ptr(), src.len()) }
+    };
+    let qk = if bits > 0 { [qkern(8), qkern(4)] } else { [0, 0] };
+    // tensors back to back in one GPU buffer (q/k/v: one matvec); None if any is missing. bits: quantized, if they are
+    // matrices whose rows split into whole groups
+    let cat = |names: &[String], bits: u32| -> Option<W> {
         let ts = names.iter().map(|n| tensors.get(n)).collect::<Option<Vec<_>>>()?;
         assert!(ts.iter().all(|t| t.dtype == ts[0].dtype && t.len % 4.0 == 0.0), "{names:?}: mixed dtypes, or odd sizes");
-        let g = unsafe { gpu_buf(ts.iter().map(|t| t.len).sum()) };
-        let mut at = 0.0;
-        for t in &ts {
-            unsafe { gpu_upload(g, t.file, t.off, t.len, at) };
-            at += t.len;
+        let raw = W { buf: 0, ty: dtype_wgsl(&ts[0].dtype), quad: dtype_quad(&ts[0].dtype), groups: 0 };
+        let cols = *ts[0].shape.last().unwrap();
+        if bits == 0 || cols % 64 != 0 || ts[0].dtype != mdtype || ts.iter().any(|t| t.shape.len() != 2 || t.shape[1] != cols) {
+            let g = unsafe { gpu_buf(ts.iter().map(|t| t.len).sum()) };
+            let mut at = 0.0;
+            for t in &ts {
+                unsafe { gpu_upload(g, t.file, t.off, t.len, at) };
+                at += t.len;
+            }
+            return Some(W { buf: g, ..raw });
         }
-        Some(W { buf: g, ty: dtype_wgsl(&ts[0].dtype), quad: dtype_quad(&ts[0].dtype) })
+        let quad = if bits == 4 { Q4 } else { Q8 };
+        let groups: u32 = ts.iter().map(|t| t.shape[0] * cols / quad.per).sum();
+        let g = unsafe { gpu_buf(groups as f64 * 18.0) }; // 16-byte chunks, then a f16 scale each
+        let mut at = 0;
+        for t in &ts {
+            let n = t.shape[0] * cols / quad.per;
+            unsafe { gpu_convert(qk[(bits == 4) as usize], g, t.file, t.off, t.len, at as f64, (t.len / n as f64) as u32, groups as f64) };
+            at += n;
+        }
+        Some(W { buf: g, quad, groups, ..raw })
     };
-    let get = |name: &str| cat(&[name.into()]);
+    let get = |name: &str| cat(&[name.into()], 0);
     let w = |name: &str| get(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+    let mat = |name: &str, bits: u32| cat(&[name.into()], bits).unwrap_or_else(|| panic!("missing tensor {name}"));
+    let eb = bits.min(1) * 8; // embeddings (and so a tied lm_head): 8-bit when quantizing at all
 
-    let embed_name = "model.embed_tokens.weight";
     let head_name = if tensors.contains_key("lm_head.weight") { "lm_head.weight" } else { embed_name };
     let vocab = tensors[head_name].shape[0];
 
@@ -346,6 +421,9 @@ pub extern "C" fn init(ctx: u32) {
         logits: vec![0.0; vocab as usize],
         best_buf: buf(4),
         best: 0,
+        sg,
+        kv: Vec::new(),
+        kvd: kvd as usize,
         hist: Vec::new(),
         pos: 0,
         ctx: ctx as usize,
@@ -359,7 +437,7 @@ pub extern "C" fn init(ctx: u32) {
     let (x, xn, qkv, att, g) = (buf(d * 4), buf(d * 4), buf(qkv_rows * 4), buf(nh * hd * 4), buf(f * 4));
     let c = CHUNK; // prefill's activations: a row per token
     let (xs, qkvs, atts, gs) = (buf(c * d * 4), buf(c * qkv_rows * 4), buf(c * nh * hd * 4), buf(c * f * 4));
-    let embed = w(embed_name);
+    let embed = mat(embed_name, eb);
     let p = r.params;
 
     let dims = format!("const D = {d}u; const D2 = {}u; const EPS = {eps:?};", d / 2);
@@ -374,18 +452,23 @@ pub extern "C" fn init(ctx: u32) {
         r.op(k, &[src, nw.buf, dst], 1, 1);
     };
 
-    let k_embed = r.kernel(include_str!("wgsl/embed.wgsl"), &format!("{dims}\n{}", embed.ty));
-    r.op(k_embed, &[p, embed.buf, x], (d / 2).div_ceil(64), 1);
-    r.op_pre(k_embed, &[p, embed.buf, xs], (d / 2).div_ceil(64), c);
+    let k_embed = r.kernel(
+        include_str!("wgsl/embed.wgsl"),
+        &format!("{dims}\nconst QOFF = {}u;\n{}\nfn sw(k: u32) -> f32 {{ return {}; }}", embed.groups, embed.quad.unq, embed.quad.scale.replace("B[", "W[")),
+    );
+    r.op(k_embed, &[p, embed.buf, x], d.div_ceil(64), 1);
+    r.op_pre(k_embed, &[p, embed.buf, xs], d.div_ceil(64), c);
     for l in 0..layers {
         let name = |s: &str| format!("model.layers.{l}.{s}");
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
+        let lm = |s: &str| mat(&name(&format!("{s}.weight")), bits);
         let lb = |s: &str| get(&name(&format!("{s}.bias")));
         let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
+        r.kv.extend([kc, vc]);
         let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
-        let (qkv_w, qkv_b, n_in) = (cat(&proj("weight")).expect("missing q/k/v weights"), cat(&proj("bias")), Some((lw("input_layernorm"), eps)));
-        let (o_w, o_b, n_post) = (lw("self_attn.o_proj"), lb("self_attn.o_proj"), Some((lw("post_attention_layernorm"), eps)));
-        let (gate, up, down) = (lw("mlp.gate_proj"), lw("mlp.up_proj"), lw("mlp.down_proj"));
+        let (qkv_w, qkv_b, n_in) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0), Some((lw("input_layernorm"), eps)));
+        let (o_w, o_b, n_post) = (lm("self_attn.o_proj"), lb("self_attn.o_proj"), Some((lw("post_attention_layernorm"), eps)));
+        let (gate, up, down) = (lm("mlp.gate_proj"), lm("mlp.up_proj"), lm("mlp.down_proj"));
         // q/k norm weights (Qwen3), bound from binding `at` on
         let qk = get(&name("self_attn.q_norm.weight")).map(|qn| (qn, lw("self_attn.k_norm")));
         let no_qkn = "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }";
@@ -423,7 +506,7 @@ pub extern "C" fn init(ctx: u32) {
     r.op_pre(k_last, &[p, xs, x], d.div_ceil(64), 1);
     let tail = r.prog.len();
     norm(&mut r, w("model.norm.weight"), x, xn);
-    let head = if head_name == embed_name { embed } else { w(head_name) };
+    let head = if head_name == embed_name { embed } else { mat(head_name, eb) };
     r.matvec(head, None, None, None, xn, r.logits_buf, vocab, d, false); // final norm stays a dispatch: lm_head has ~40k workgroups
     assert!(vocab >= 256, "vocab under 256");
     let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const V = {vocab}u;"));
@@ -432,7 +515,8 @@ pub extern "C" fn init(ctx: u32) {
     r.pre.extend(tail);
 
     log(&format!(
-        "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} | {} kernels, {} dispatches/token, {} per prefill chunk",
+        "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} {} | {} kernels, {} dispatches/token, {} per prefill chunk",
+        if bits > 0 { format!("q{bits}") } else { mdtype.to_lowercase() },
         r.kernels.len(),
         r.prog.len(),
         r.pre.len()
@@ -467,7 +551,17 @@ pub extern "C" fn tokenize() -> i32 {
 /// Returns tokens left to process, or -1 if empty / longer than ctx.
 #[unsafe(no_mangle)]
 pub extern "C" fn prompt() -> i32 {
-    let ids = input();
+    context(input())
+}
+
+/// prompt() with token ids (u32s) in inbuf.
+#[unsafe(no_mangle)]
+pub extern "C" fn prompt_ids() -> i32 {
+    let r = rt();
+    context(r.inbuf.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
+}
+
+fn context(ids: Vec<u32>) -> i32 {
     let r = rt();
     if ids.is_empty() || ids.len() >= r.ctx {
         return -1;
@@ -476,6 +570,40 @@ pub extern "C" fn prompt() -> i32 {
     r.hist = ids;
     r.pos = keep;
     (r.hist.len() - keep) as i32
+}
+
+/// A snapshot is the context (save()) and the GPU state that goes with it: (buffer, bytes from its start) pairs, as u32s
+/// in out_ptr/out_len: each layer's K and V rows for hist[..pos]. All else on the GPU is weights, or rewritten before
+/// it is read; all else in memory is what init() makes of the model files, the same every time.
+#[unsafe(no_mangle)]
+pub extern "C" fn state() -> i32 {
+    let r = rt();
+    let n = (r.pos * r.kvd * 4) as u32;
+    r.out = r.kv.iter().flat_map(|&b| [b, n]).flat_map(u32::to_le_bytes).collect();
+    r.kv.len() as i32
+}
+
+/// The context, for a snapshot: [pos, rng lo, rng hi, hist..] as u32s in out_ptr/out_len.
+#[unsafe(no_mangle)]
+pub extern "C" fn save() -> i32 {
+    let r = rt();
+    let v: Vec<u32> = [r.pos as u32, r.rng as u32, (r.rng >> 32) as u32].into_iter().chain(r.hist.iter().copied()).collect();
+    r.out = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    v.len() as i32
+}
+
+/// save()'s u32s, from inbuf, back (then state()'s rows go back into its buffers). -1 if they don't fit this ctx.
+#[unsafe(no_mangle)]
+pub extern "C" fn load() -> i32 {
+    let r = rt();
+    let v: Vec<u32> = r.inbuf.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    if v.len() < 3 || v.len() - 3 >= r.ctx || v[0] as usize > v.len() - 3 {
+        return -1;
+    }
+    r.pos = v[0] as usize;
+    r.rng = v[1] as u64 | (v[2] as u64) << 32;
+    r.hist = v[3..].to_vec();
+    0
 }
 
 #[unsafe(no_mangle)]

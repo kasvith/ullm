@@ -1,8 +1,8 @@
 // The whole "OS" the wasm runtime sees: named files, WebGPU, and the JS RegExp engine.
 // No model logic here beyond knowing which files a HF model repo is made of.
-// Snapshots: between export calls the wasm instance is just its linear memory (its one mutable global, the stack
-// pointer, is back at its start value). Memory + every GPU buffer + the sources of the GPU objects is the whole
-// runtime: snapshot() packs it into one file, boot({ snap }) resumes it in any worker or page, no model files needed.
+// Snapshots: what init() makes of a model is the same every time, so a snapshot is just the context on top of it: the
+// tokens, the sampler's rng, and the KV cache rows in use (MBs, not the GBs of weights). boot({ snap }) loads the
+// model as usual, then puts those back.
 const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const SMALL = ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "model.safetensors.index.json"];
 const CHUNK = 1 << 26; // weights stream to the GPU in 64 MB pieces
@@ -17,8 +17,10 @@ export type BootOptions = {
   model?: string;
   hf?: string;
   ctx?: number;
-  onProgress?: (what: "weights" | "restore", done: number, total: number) => void;
-  /** a Blob from snapshot(): resumes that runtime instead (wasm, model, ctx are then ignored) */
+  /** store matrices as 8-bit or 4-bit integers (quantized on the GPU while loading); default: as the files have them */
+  quant?: 0 | 4 | 8;
+  onProgress?: (what: "weights", done: number, total: number) => void;
+  /** a Blob from snapshot(): resumes that runtime (its wasm, model, ctx and quant; those options are then ignored) */
   snap?: Blob;
 };
 export type GenerateOptions = { temp?: number; topK?: number; max?: number; ids?: number[] };
@@ -26,10 +28,14 @@ export type Runtime = Awaited<ReturnType<typeof boot>>;
 
 type Exports = {
   memory: WebAssembly.Memory;
-  init(ctx: number): void;
+  init(ctx: number, bits: number, sg: number): void;
   inbuf(n: number): number;
   tokenize(): number;
   prompt(): number;
+  prompt_ids(): number;
+  state(): number;
+  save(): number;
+  load(): number;
   reset(): void;
   forward(logits: number): number;
   sample(temp: number, topK: number): number;
@@ -37,16 +43,19 @@ type Exports = {
   out_ptr(): number;
   out_len(): number;
 };
-type Upload = { b: number; off: number; n: number; dst: number };
+// file bytes [off, off + n) -> buffer b at dst; with k: through kernel k instead, a 64 MB piece at a time (quant.wgsl:
+// dst is then the first group, gb file bytes per group, qoff where the scales start)
+type Upload = { b: number; off: number; n: number; dst: number; k?: number; gb?: number; qoff?: number };
 type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
-type SnapHead = { ullm: 1; meta: Meta; app: unknown; mem: number; bufs: number[]; kernels: string[]; binds: [number, number[]][]; parts: number[] };
+type SnapHead = { ullm: 2; model: string; ctx: number; quant: number; app: unknown; context: number[]; parts: number[] };
 type Bind = [GPUComputePipeline, GPUBindGroup, number, number[]]; // pipeline, group, kernel handle, buffer handles
 
-export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://huggingface.co", ctx = 2048, onProgress = () => {}, snap }: BootOptions) {
+export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://huggingface.co", ctx = 2048, quant = 0, onProgress = () => {}, snap }: BootOptions) {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw new Error("WebGPU not available");
   const L = adapter.limits;
   const device = await adapter.requestDevice({
+    requiredFeatures: (["subgroups"] as GPUFeatureName[]).filter((f) => adapter.features.has(f)),
     requiredLimits: {
       maxStorageBufferBindingSize: L.maxStorageBufferBindingSize,
       maxBufferSize: L.maxBufferSize,
@@ -56,7 +65,8 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   device.onuncapturederror = (e) => console.error("gpu:", e.error.message);
 
   const S = snap && (await unpack(snap));
-  const files = S ? [] : await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`);
+  if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
+  const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`);
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory, staging: GPUBuffer | undefined, pending: Promise<void> | undefined, panic: string | undefined;
@@ -67,7 +77,7 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   const u32 = (p: number, n: number) => new Uint32Array(mem.buffer, p, n);
   const str = (p: number, n: number) => dec.decode(u8(p, n));
 
-  // GPU objects, by handle. Sources are kept so a snapshot can rebuild them under the same handles.
+  // GPU objects, by handle (kernel sources kept for profile()'s labels)
   const mk = {
     buf: (size: number) => bufs.push(device.createBuffer({ size, usage: STORAGE })) - 1,
     kernel: (code: string) => {
@@ -111,6 +121,7 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     gpu_buf: (size: number) => mk.buf(Math.ceil(size / 16) * 16 || 16),
     gpu_write: (b: number, off: number, p: number, n: number) => device.queue.writeBuffer(bufs[b]!, off, u8(p, n)),
     gpu_upload: (b: number, f: number, off: number, n: number, dst = 0) => files[f]!.uploads!.push({ b, off, n, dst }), // runs after init(): see below
+    gpu_convert: (k: number, b: number, f: number, off: number, n: number, dst: number, gb: number, qoff: number) => files[f]!.uploads!.push({ b, off, n, dst, k, gb, qoff }),
     gpu_kernel: (p: number, n: number) => mk.kernel(str(p, n)),
     gpu_bind: (k: number, p: number, n: number) => mk.bind(k, [...u32(p, n)]),
     gpu_run: (p: number, n: number) => {
@@ -146,52 +157,51 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     return enc.finish();
   }
 
-  const wasmBytes = S ? await S.parts[0]!.arrayBuffer() : await (await fetch(wasm)).arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(wasmBytes, { host });
+  const { instance } = await WebAssembly.instantiate(await (await fetch(wasm)).arrayBuffer(), { host });
   const ex = instance.exports as unknown as Exports;
   mem = ex.memory;
-  let meta: Meta, done = 0;
-  if (S) {
-    const m = new Uint8Array(await S.parts[1]!.arrayBuffer());
-    mem.grow((S.mem - mem.buffer.byteLength) / 65536);
-    new Uint8Array(mem.buffer).fill(0, m.length).set(m);
-    const total = S.parts.slice(2).reduce((a, p) => a + p.size, 0);
-    for (const [i, size] of S.bufs.entries()) {
-      const b = bufs[mk.buf(size)]!, part = S.parts[2 + i]!;
-      for (let at = 0; at < part.size; at += CHUNK) {
-        const c = new Uint8Array(await part.slice(at, at + CHUNK).arrayBuffer());
-        device.queue.writeBuffer(b, at, c);
-        onProgress("restore", (done += c.length), total);
-      }
-    }
-    S.kernels.forEach((code) => mk.kernel(code));
-    S.binds.forEach(([k, ids]) => mk.bind(k, ids));
-    meta = S.meta;
-  } else {
-    try {
-      ex.init(ctx);
-    } catch (e) {
-      throw new Error(panic ?? (e as Error).message); // e.g. "model_type gemma2 not supported yet"
-    }
-    const total = files.reduce((a, f) => a + (f.size ?? 0), 0);
-    // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
-    await Promise.all(files.filter((f) => f.s).map(async ({ s, uploads }) => {
-      uploads!.sort((a, b) => a.off - b.off);
-      for (const u of uploads!) {
-        await s!.take(u.off - s!.pos, false); // skip tensors the model doesn't use
-        for (let at = 0; at < u.n; ) {
-          const n = Math.min(u.n - at, CHUNK), chunk = (await s!.take(n))!;
-          device.queue.writeBuffer(bufs[u.b]!, u.dst + at, n % 4 ? pad4(chunk) : chunk);
-          at += n;
-          onProgress("weights", (done += n), total);
-        }
-      }
-      s!.cancel();
-    }));
-    const text = (n: string) => named(n) && dec.decode(named(n)!.bytes);
-    meta = { chat_template: text("chat_template.jinja") || undefined };
-    for (const n of ["config.json", "generation_config.json", "tokenizer_config.json"]) meta[n] = named(n) && JSON.parse(text(n) as string);
+  try {
+    ex.init(ctx, quant, device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0);
+  } catch (e) {
+    throw new Error(panic ?? (e as Error).message); // e.g. "model_type gemma2 not supported yet"
   }
+  const total = files.reduce((a, f) => a + (f.size ?? 0), 0);
+  let done = 0;
+  // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
+  await Promise.all(files.filter((f) => f.s).map(async ({ s, uploads }) => {
+    let piece: GPUBuffer | undefined, prm: GPUBuffer | undefined; // conversions: the file bytes, and [g, n, qoff]
+    const groups = new Map<string, GPUBindGroup>();
+    uploads!.sort((a, b) => a.off - b.off);
+    for (const u of uploads!) {
+      await s!.take(u.off - s!.pos, false); // skip tensors the model doesn't use
+      for (let at = 0; at < u.n; ) {
+        const n = Math.min(u.n - at, CHUNK), chunk = (await s!.take(n))!;
+        if (u.k == null) device.queue.writeBuffer(bufs[u.b]!, u.dst + at, n % 4 ? pad4(chunk) : chunk);
+        else {
+          piece ??= device.createBuffer({ size: CHUNK, usage: STORAGE });
+          prm ??= device.createBuffer({ size: 16, usage: STORAGE });
+          device.queue.writeBuffer(piece, 0, chunk);
+          device.queue.writeBuffer(prm, 0, new Uint32Array([u.dst + at / u.gb!, n / u.gb!, u.qoff!]));
+          const pipe = kernels[u.k]!, key = `${u.k}:${u.b}`;
+          if (!groups.has(key)) groups.set(key, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [prm, piece, bufs[u.b]!].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+          const e = device.createCommandEncoder(), pass = e.beginComputePass();
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, groups.get(key)!);
+          pass.dispatchWorkgroups(Math.ceil(n / u.gb! / 128)); // a thread per pair of groups
+          pass.end();
+          device.queue.submit([e.finish()]);
+        }
+        at += n;
+        onProgress("weights", (done += n), total);
+      }
+    }
+    s!.cancel();
+    await device.queue.onSubmittedWorkDone();
+    piece?.destroy(), prm?.destroy();
+  }));
+  const text = (n: string) => named(n) && dec.decode(named(n)!.bytes);
+  const meta: Meta = { chat_template: text("chat_template.jinja") || undefined };
+  for (const n of ["config.json", "generation_config.json", "tokenizer_config.json"]) meta[n] = named(n) && JSON.parse(text(n) as string);
   await device.queue.onSubmittedWorkDone();
 
   const out = () => u8(ex.out_ptr(), ex.out_len()).slice();
@@ -200,13 +210,14 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     u8(ex.inbuf(b.length), b.length).set(b);
   };
 
-  // Stream decoded text continuing `context` (the full conversation, special tokens allowed).
+  // Stream decoded text continuing `context` (the full conversation, special tokens allowed; or its token ids).
   // KV for the part of `context` already processed is reused. Pass `ids: []` to collect token ids.
   // context null: keep generating from where the runtime is (e.g. right after boot({ snap })).
-  async function* generate(context: string | null, { temp = 0, topK = 40, max = 256, ids }: GenerateOptions = {}) {
+  async function* generate(context: string | number[] | null, { temp = 0, topK = 40, max = 256, ids }: GenerateOptions = {}) {
     if (context != null) {
-      put(context);
-      const todo = ex.prompt();
+      if (typeof context === "string") put(context);
+      else u8(ex.inbuf(context.length * 4), context.length * 4).set(new Uint8Array(Uint32Array.from(context).buffer));
+      const todo = typeof context === "string" ? ex.prompt() : ex.prompt_ids();
       if (todo < 0) throw new Error("context empty or longer than ctx");
       console.debug(`ullm: prefill ${todo} new tokens`);
     }
@@ -228,22 +239,31 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
     return [...new Uint32Array(out().buffer, 0, n)];
   };
 
-  // One file: u64 header length, JSON header, then the parts it sizes (wasm, memory, each GPU buffer) back to back.
+  // the runtime's u32s from one of its exports (save, state)
+  const words = (n: number) => [...new Uint32Array(u8(ex.out_ptr(), n * 4).slice().buffer)];
+  const kv = () => {
+    const w = words(ex.state() * 2);
+    return w.filter((_, i) => i % 2 === 0).map((b, i) => [b, w[2 * i + 1]!] as const); // (buffer, bytes in use)
+  };
+
+  // One file: u64 header length, JSON header, then the parts it sizes (the KV rows in use, a buffer each) back to back.
   // Call between generate() steps. `app`: any JSON the frontend wants back on resume (e.g. its messages).
+  // ponytail: the model is named, not pinned: a repo whose weights change since makes a resume that runs, wrongly
   async function snapshot(app: unknown = null) {
     await pending;
-    const parts = [new Blob([wasmBytes]), new Blob([trim(new Uint8Array(mem.buffer))])];
-    for (const b of bufs) parts.push(await readBuf(b));
-    const head: SnapHead = { ullm: 1, meta, app, mem: mem.buffer.byteLength, bufs: bufs.map((b) => b.size), kernels: codes, binds: binds.map((b) => [b[2], b[3]]), parts: parts.map((p) => p.size) };
+    const parts: Blob[] = [];
+    for (const [b, n] of kv()) parts.push(await readBuf(bufs[b]!, n));
+    const head: SnapHead = { ullm: 2, model, ctx, quant, app, context: words(ex.save()), parts: parts.map((p) => p.size) };
     const h = enc.encode(JSON.stringify(head)), n = new DataView(new ArrayBuffer(8));
     n.setBigUint64(0, BigInt(h.length), true);
     return new Blob([n, h, ...parts]);
   }
-  async function readBuf(b: GPUBuffer) {
-    const st = device.createBuffer({ size: Math.min(b.size, CHUNK), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  async function readBuf(b: GPUBuffer, size: number) {
+    if (!size) return new Blob([]);
+    const st = device.createBuffer({ size: Math.min(size, CHUNK), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const chunks: Uint8Array<ArrayBuffer>[] = [];
-    for (let at = 0; at < b.size; at += st.size) {
-      const n = Math.min(st.size, b.size - at), e = device.createCommandEncoder();
+    for (let at = 0; at < size; at += st.size) {
+      const n = Math.min(st.size, size - at), e = device.createCommandEncoder();
       e.copyBufferToBuffer(b, at, st, 0, n);
       device.queue.submit([e.finish()]);
       await st.mapAsync(GPUMapMode.READ, 0, n);
@@ -251,7 +271,6 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
       st.unmap();
     }
     st.destroy();
-    chunks.push(trim(chunks.pop()!)); // ponytail: only the last 64 MB trimmed; it is what holds unused KV rows
     return new Blob(chunks);
   }
 
@@ -287,20 +306,55 @@ export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://hugg
   }
 
   // The first GPU run after a load is slow (~0.5 s for a 1B model, once: the weights' first touch?), so pay it here,
-  // while "loading", instead of on the first message: a prefill and a decode step, then forget them. A restored
-  // snapshot keeps its context, so it skips this.
-  if (!S) {
-    for await (const _ of generate("Hello, world", { max: 2 }));
-    ex.reset();
+  // while "loading", instead of on the first message: a prefill and a decode step, then forget them.
+  for await (const _ of generate("Hello, world", { max: 2 }));
+  ex.reset();
+
+  // Resume: the snapshot's context, and its KV rows (rows past them hold the warm-up's leftovers, never read)
+  if (S) {
+    const c = new Uint8Array(Uint32Array.from(S.context).buffer);
+    u8(ex.inbuf(c.length), c.length).set(c);
+    if (ex.load() < 0) throw new Error("snapshot: its context is longer than this runtime's");
+    for (const [i, [b]] of kv().entries()) device.queue.writeBuffer(bufs[b]!, 0, new Uint8Array(await S.parts[i]!.arrayBuffer()));
+    await device.queue.onSubmittedWorkDone();
   }
 
-  return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, profile, app: S?.app as any, meta, device };
+  return { generate, tokenize, reset: () => ex.reset(), seed: (s: number) => ex.seed(s), snapshot, profile, app: S?.app as any, meta, device, model, quant };
+}
+
+// Files from huggingface.co stay in the browser's Cache API: a model downloads once. (A dev server's mirror caches
+// on disk itself.) A download that doesn't finish caches nothing; one the quota can't hold is just not cached.
+const CACHE = "ullm-hf";
+async function cached(url: string) {
+  if (!url.startsWith("https://huggingface.co/") || !self.caches) return fetch(url);
+  const c = await caches.open(CACHE), hit = await c.match(url);
+  if (hit) return hit;
+  const r = await fetch(url);
+  if (!r.ok || !r.body) return r;
+  const [a, b] = r.body.tee();
+  c.put(url, new Response(b, { headers: r.headers })).catch(() => {});
+  return new Response(a, { headers: r.headers });
+}
+
+/** Models whose files are all in the browser's cache: they load without a download. */
+export async function cachedModels() {
+  if (!self.caches) return [];
+  const c = await caches.open(CACHE), out: { id: string; gb: number; config: Record<string, any> }[] = [];
+  for (const { url } of await c.keys()) {
+    const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/main\/config\.json$/);
+    if (!m) continue;
+    const base = url.slice(0, -"/config.json".length), index = await c.match(`${base}/model.safetensors.index.json`);
+    const shards = index ? [...new Set(Object.values((await index.json()).weight_map as Record<string, string>))] : ["model.safetensors"];
+    const rs = await Promise.all(shards.map((f) => c.match(`${base}/${f}`)));
+    if (rs.every(Boolean)) out.push({ id: m[1]!, gb: rs.reduce((a, r) => a + +(r!.headers.get("content-length") ?? 0), 0) / 1e9, config: await (await c.match(url))!.json() });
+  }
+  return out;
 }
 
 // model repo -> file table: { name, bytes } (bytes = a whole small file, or just a shard's safetensors header;
 // shards also carry s, the stream positioned after the header, and size)
 async function fetchModel(base: string) {
-  const get = (f: string) => fetch(`${base}/${f}`);
+  const get = (f: string) => cached(`${base}/${f}`);
   const files: File[] = [];
   await Promise.all(SMALL.map(async (name) => {
     const r = await get(name);
@@ -334,15 +388,8 @@ async function unpack(blob: Blob) {
     let at = 8 + n;
     S = { ...head, parts: head.parts.map((len) => blob.slice(at, (at += len))) };
   } catch {}
-  if (S?.ullm !== 1) throw new Error("not an ullm snapshot");
+  if (S?.ullm !== 2) throw new Error(S ? "a snapshot from an older ullm" : "not an ullm snapshot");
   return S;
-}
-
-// drop trailing zero bytes (whole u32s): a fresh buffer is zero there anyway
-function trim(a: Uint8Array<ArrayBuffer>) {
-  let n = a.length;
-  while (n && !a[n - 1]) n--;
-  return a.subarray(0, Math.ceil(n / 4) * 4);
 }
 
 function pad4(a: Uint8Array<ArrayBuffer>) {

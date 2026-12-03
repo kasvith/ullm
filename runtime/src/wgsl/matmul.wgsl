@@ -3,7 +3,8 @@
 // NORM: each X row RMS-normalized first (x * rsqrt(mean(x^2) + EPS) * nw; the scale lands on the sums at the end).
 // Workgroup tile: 64 rows x 32 tokens, K in steps of 32 through workgroup memory; each thread 4 rows x 2 tokens.
 // (Tried: 64x64 tiles with 4x4 per thread, K steps of 32 or 16: 20-35% slower on M1 Pro, fewer workgroups.)
-// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, US. prelude: PER, unq (weight j of a 16-byte chunk), uw, bias, act, nw
+// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, US. prelude: PER, unq (weight j of a 16-byte chunk), sw/su (chunk
+// scales of W/U), uw, bias, act, nw
 // ponytail: plain shared-memory tiling, ~1 TFLOPS on M1 Pro; subgroup matrices when they leave experimental
 @group(0) @binding(0) var<storage, read> p: array<u32>;       // [pos0, n, tokens]
 @group(0) @binding(1) var<storage, read> W: array<vec4u>;
@@ -36,13 +37,16 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let ci = k0 / PER + c;
       var w = vec4u(0u);
       var u = vec4u(0u);
+      var sc = vec2f(0.0);
       if (r0 + row < ROWS && ci < CQ) {
-        w = W[(r0 + row) * CQ + ci];
-        if (GLU) { u = uw((r0 + row) * CQ + ci); }
+        let k = (r0 + row) * CQ + ci;
+        w = W[k];
+        sc.x = sw(k);
+        if (GLU) { u = uw(k); sc.y = su(k); }
       }
       for (var j = 0u; j < PER; j++) {
-        ws[(c * PER + j) * 64u + row] = unq(w, j);
-        if (GLU) { us[(c * PER + j) * 64u + row] = unq(u, j); }
+        ws[(c * PER + j) * 64u + row] = unq(w, j) * sc.x;
+        if (GLU) { us[(c * PER + j) * 64u + row] = unq(u, j) * sc.y; }
       }
     }
     let kc = k0 / 4u + t % 8u;

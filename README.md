@@ -2,10 +2,11 @@
 
 LLM inference in the browser: a Rust runtime compiled to WebAssembly that drives WebGPU directly.
 The JavaScript host is a thin syscall layer (files, GPU buffers and kernels, regex); the model code,
-tokenizer and sampler live in wasm. Models load straight from Hugging Face safetensors.
+tokenizer and sampler live in wasm. Models load straight from Hugging Face safetensors, once: the
+browser keeps them. Weights can be stored as 8-bit or 4-bit integers, quantized on the GPU as they load.
 
-A running model can be saved to one file (wasm memory, GPU buffers, conversation) and resumed in
-another tab or worker.
+A conversation can be saved to a file of a few MB (its tokens, the KV cache rows in use, the sampler's
+state) and resumed in another tab or worker: the model loads as usual, the conversation picks up where it was.
 
 ## Layout
 
@@ -36,4 +37,6 @@ Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<repo>
 ```
 
-Supported architectures: Llama, Mistral, Qwen2, Qwen3 (bf16/f16/f32 safetensors).
+Quantized (`/check/?quant=8` or `4`): agreement with the reference's greedy tokens, teacher-forced.
+
+Supported architectures: Llama, Mistral, Qwen2, Qwen3 (bf16/f16/f32 safetensors; stored as is, or 8-/4-bit).
