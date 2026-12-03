@@ -69,7 +69,11 @@
   }
 }
 
+/* the visible viewport, kept by main.tsx (iOS shrinks only the visual viewport when the keyboard opens) */
+:root { --vvh: 100dvh; --vvt: 0px; --safe-b: env(safe-area-inset-bottom); }
+
 @layer base {
+  html, body { overscroll-behavior: none; }
   * { @apply border-border; }
   body { @apply m-0 bg-background font-mono text-xs leading-normal text-foreground; font-stretch: 87.5%; }
 }

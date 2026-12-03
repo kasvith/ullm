@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Globe, SlidersHorizontal } from "lucide-react";
+import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import { cn } from "cn";
@@ -11,12 +12,16 @@ import { go, ModelPicker } from "./ModelPicker.tsx";
 
 const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
 const REPO = "https://github.com/kasvith/ullm";
-const params = new URLSearchParams(location.search);
 // how weights are stored on the GPU: 8-bit matches the original weights' greedy output on every reference model and
 // is faster; 4-bit is half that again, a little less exact (and too coarse for the smallest models)
 const QUANTS = { 8: "8-bit", 4: "4-bit", 0: "16-bit" } as const;
 type Quant = 0 | 4 | 8;
-const QUANT = (Number(params.get("quant") ?? 8) in QUANTS ? Number(params.get("quant") ?? 8) : 8) as Quant;
+// what the URL asks for
+const wanted = () => {
+  const p = new URLSearchParams(location.search),
+    q = Number(p.get("quant") ?? 8);
+  return { model: p.get("model") ?? DEFAULT_MODEL, quant: (q in QUANTS ? q : 8) as Quant };
+};
 const QUANT_NOTES: Record<Quant, string> = {
   0: "The weights as published: the largest and slowest.",
   8: "Same output as 16-bit on every model ullm is tested with, at about half the size.",
@@ -37,7 +42,7 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
   const v = Number(localStorage.getItem(k) ?? NaN);
   return ok(v) ? v : d;
 };
-const MOD = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘" : "Ctrl ";
+const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
@@ -55,8 +60,8 @@ declare global {
 }
 
 export function App() {
-  const [model, setModel] = useState(() => params.get("model") ?? DEFAULT_MODEL);
-  const [quant, setQuant] = useState<Quant>(QUANT);
+  const [model, setModel] = useState(() => wanted().model);
+  const [quant, setQuant] = useState<Quant>(() => wanted().quant);
   const [llm, setLlm] = useState<Runtime | null>(null);
   const [failed, setFailed] = useState<string | null>(null); // why the first load failed
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -77,31 +82,45 @@ export function App() {
   const prompt = (convo: Turn[]) => (template ? template(plain(convo)) : convo.map((m) => m.content).join("")); // base model: plain continuation
 
   // Load `model` from the HF mirror, or resume a snapshot file (runtime + this chat). A failed resume keeps the current one.
-  async function start(snap?: Blob) {
+  // boot a model in this page: on load, for another model or weights (the conversation carries over: every reply
+  // prefills it in full), or from a saved file
+  async function start(snap?: Blob, want = snap ? { model, quant } : wanted()) {
     setBusy(true);
     setLoad({ got: 0, total: 0, resuming: !!snap });
+    // another model or weights: free the GPU first, as both may not fit; a file keeps the old one until it loads
+    let keep = llm;
+    if (!snap && llm) {
+      llm.device.destroy();
+      setLlm((keep = null));
+    }
+    if (!snap) {
+      // the lattice redraws at the new size as it loads
+      setModel(want.model);
+      setQuant(want.quant);
+    }
     const t0 = performance.now();
     let next: Runtime;
     try {
       next = await boot({
-        model,
+        model: want.model,
         hf: import.meta.env.DEV ? "/hf" : undefined, // dev: the dev server's mirror of huggingface.co
-        quant,
+        quant: want.quant,
         snap,
         onProgress: (_, got, total) => setLoad({ got, total, resuming: !!snap }),
       });
     } catch (e) {
       setLoad(null);
       setStatus({ text: (e as Error).message, bad: true });
-      if (!llm) setFailed((e as Error).message);
-      return setBusy(!llm);
+      if (!keep) setFailed((e as Error).message);
+      return setBusy(!keep);
     }
-    llm?.device.destroy();
+    keep?.device.destroy();
+    setFailed(null);
     window.llm = next;
     setLlm(next);
     setModel(next.model);
     setQuant(next.quant as Quant);
-    setTurns(next.app?.messages ?? []);
+    if (snap) setTurns(next.app?.messages ?? []);
     setLoad(null);
     setRate(null);
     setStatus({ text: `${snap ? "Resumed" : "Loaded"} in ${since(t0)}s` });
@@ -109,7 +128,26 @@ export function App() {
   }
   // oxlint-disable-next-line react-hooks/exhaustive-deps, react/set-state-in-effect, react/exhaustive-effect-dependencies -- load once, on mount
   useEffect(() => void start(), []);
-  useEffect(() => void (busy || input.current?.focus()), [busy]);
+  // the picker and the weights buttons change the URL; so do back and forward. Mid-load or mid-reply there's no
+  // stopping the GPU, so then the page reloads instead
+  useEffect(() => {
+    const on = () => (busy && !failed ? location.reload() : void start());
+    addEventListener("popstate", on);
+    return () => removeEventListener("popstate", on);
+  });
+  // back to the message box after a reply, where there's a mouse; on a phone that would raise the keyboard over it
+  useEffect(() => void (busy || !matchMedia("(pointer: fine)").matches || input.current?.focus()), [busy]);
+  // a log scrolled to its end stays there when it gets shorter (a phone's keyboard opening, the message box growing)
+  useEffect(() => {
+    const el = log.current!;
+    let h = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (el.scrollHeight - el.scrollTop - h < 8) el.scrollTop = el.scrollHeight;
+      h = el.clientHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   useEffect(() => {
     localStorage.setItem("ullm.temp", String(temp));
     localStorage.setItem("ullm.max", String(max));
@@ -123,6 +161,7 @@ export function App() {
     if (!msg || busy || !llm) return;
     const convo: Turn[] = [...turns, { role: "user", content: msg }];
     setDraft("");
+    if (input.current) input.current.style.height = "";
     setBusy(true);
     setTurns(convo);
     setReply([]);
@@ -173,22 +212,53 @@ export function App() {
     : llm
       ? `${count(llm.params)} parameters in ${quant ? QUANTS[quant] : fileBits}: ${mb(llm.gpuBytes)} MB on your GPU.`
       : "Nothing loaded.";
+  // the same, in the phone's header
+  const short = load
+    ? load.total
+      ? `${load.resuming ? "Resuming" : "Loading"}: ${mb(load.got)} of ${mb(load.total)} MB`
+      : `${load.resuming ? "Resuming" : "Loading"}…`
+    : llm
+      ? `${count(llm.params)} in ${quant ? QUANTS[quant] : fileBits}, ${mb(llm.gpuBytes)} MB on the GPU`
+      : "Nothing loaded";
+
+  const actions = (
+    <>
+      <Button
+        variant="outline"
+        title="Save this conversation, and what the model remembers of it, to a small file"
+        disabled={busy || !llm}
+        onClick={save}
+        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+      >
+        Save
+      </Button>
+      <Button
+        variant="outline"
+        title="Open a saved .ullm file"
+        disabled={busy && !failed}
+        onClick={() => file.current?.click()}
+        className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary"
+      >
+        Resume
+      </Button>
+    </>
+  );
 
   return (
-    <div className="relative flex h-dvh narrow:flex-col">
+    <div className="relative flex h-dvh narrow:fixed narrow:inset-x-0 narrow:top-(--vvt) narrow:h-(--vvh) narrow:flex-col narrow:px-[env(safe-area-inset-left)]">
       {/* the model, as an object: its weights on the GPU, what it is, how it's stored */}
       <aside
         aria-label="Model"
-        className="die relative flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:h-62 narrow:w-auto narrow:border-r-0 narrow:border-b"
+        className="die relative flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:w-auto narrow:border-r-0 narrow:border-b narrow:pt-[env(safe-area-inset-top)]"
       >
         {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
         <Lattice
           progress={progress}
           bits={quant || 16}
           active={!!reply}
-          className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full"
+          className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
         />
-        <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:h-15 narrow:pl-5">
+        <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:sr-only">
           <h1 className="text-[15px] font-semibold tracking-[-0.02em]">ullm</h1>
           <a
             href={REPO}
@@ -201,8 +271,8 @@ export function App() {
             <GitHubMark className="size-4.5" />
           </a>
         </div>
-        <div className="flex-1" />
-        <div className="relative flex-none bg-background before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-28 before:bg-linear-to-b before:from-transparent before:to-background narrow:absolute narrow:inset-x-0 narrow:bottom-0 narrow:bg-transparent narrow:bg-linear-to-b narrow:from-transparent narrow:to-background narrow:to-50% narrow:pt-10 narrow:before:hidden">
+        <div className="flex-1 narrow:hidden" />
+        <div className="relative flex-none bg-background before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-28 before:bg-linear-to-b before:from-transparent before:to-background narrow:bg-transparent narrow:before:hidden">
           {/* the weights meter */}
           <div className="mx-7 h-0.5 bg-border narrow:hidden">
             <div
@@ -213,17 +283,16 @@ export function App() {
               style={{ width: `${progress * 100}%` }}
             />
           </div>
-          <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:gap-2 narrow:px-3 narrow:pb-3">
-            <ModelPicker model={model} quant={quant}>
-              <Weights
-                model={model}
-                quant={quant}
-                disabled={busy && !failed}
-                className="hidden border-t p-3 narrow:flex"
-              />
-            </ModelPicker>
-            <div className="flex flex-col gap-2 narrow:flex-row narrow:flex-wrap narrow:items-center narrow:gap-x-4 narrow:px-1">
-              <p className="font-serif text-[17px] leading-normal text-soft narrow:font-mono narrow:text-xs">{fact}</p>
+          <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:flex-row narrow:items-center narrow:gap-1.5 narrow:p-2">
+            <ModelPicker
+              model={model}
+              quant={quant}
+              sub={reply && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
+            />
+            <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">
+              {/* the block holds two lines of this (77px: 2 × 25.5, the gap, the speed line), so a fact that wraps
+                  once loaded doesn't move anything */}
+              <p className="font-serif text-[17px] leading-normal text-soft">{fact}</p>
               {/* always there, so nothing moves when a reply starts */}
               <p className={cn("flex h-[18px] items-center gap-2.5", reply ? "text-meter" : "text-muted-foreground")}>
                 {(reply || rate != null) && (
@@ -237,30 +306,34 @@ export function App() {
             </div>
             <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
             <Credits className="-my-2 narrow:hidden" />
+            {/* phones: the rest of the panel, and Save / Resume, behind one button in the header */}
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="ghost"
+                  aria-label="Save, resume, weights"
+                  className="hidden size-12 flex-none rounded-xl bg-card/75 backdrop-blur-md hover:bg-secondary narrow:flex dark:hover:bg-secondary"
+                >
+                  <Ellipsis className="size-5" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="end"
+                sideOffset={8}
+                className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
+              >
+                <div className="grid grid-cols-2 gap-2">{actions}</div>
+                <Weights model={model} quant={quant} disabled={busy && !failed} />
+                <Credits className="-my-2" />
+              </PopoverContent>
+            </Popover>
           </div>
         </div>
       </aside>
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        <div className="flex h-16 flex-none items-center justify-end gap-2 border-b px-6 narrow:absolute narrow:top-0 narrow:right-0 narrow:z-20 narrow:h-15 narrow:border-0 narrow:px-3 narrow:[color-scheme:dark]">
-          <Button
-            variant="outline"
-            title="Save this conversation, and what the model remembers of it, to a small file"
-            disabled={busy || !llm}
-            onClick={save}
-            className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary narrow:bg-background/80"
-          >
-            Save
-          </Button>
-          <Button
-            variant="outline"
-            title="Open a saved .ullm file"
-            disabled={busy && !failed}
-            onClick={() => file.current?.click()}
-            className="h-10 rounded-[9px] px-4 text-xs hover:bg-secondary narrow:bg-background/80"
-          >
-            Resume
-          </Button>
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex h-16 flex-none items-center justify-end gap-2 border-b px-6 narrow:hidden">
+          {actions}
           <input
             ref={file}
             type="file"
@@ -276,9 +349,9 @@ export function App() {
         <div
           ref={log}
           aria-live="polite"
-          className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable_both-edges]"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
         >
-          <div className="mx-auto max-w-[680px] px-8 pt-6 pb-10 narrow:px-5">
+          <div className="mx-auto max-w-[680px] px-8 pt-6 pb-10 narrow:px-4 narrow:pt-2 narrow:pb-6">
             {shown.length ? (
               shown.map((m, i) =>
                 m.role === "user" ? (
@@ -320,21 +393,26 @@ export function App() {
               e.currentTarget.requestSubmit();
             }
           }}
-          className="mx-auto w-full max-w-[680px] flex-none px-8 pb-7 narrow:px-3 narrow:pb-3"
+          className="mx-auto w-full max-w-[680px] flex-none px-8 pb-7 narrow:px-2 narrow:pt-1 narrow:pb-[max(0.5rem,var(--safe-b))]"
         >
-          <div className="rounded-[14px] border bg-card shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground">
+          <div className="rounded-[14px] border bg-card shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
             <textarea
               ref={input}
-              rows={3}
+              rows={1}
               placeholder="Ask something"
-              title={`Enter or ${MOD}Enter to send, Shift+Enter for a new line`}
+              title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
               aria-label="Message"
               disabled={busy}
               value={draft}
-              className="block max-h-48 w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:pt-3.5"
-              onChange={(e) => setDraft(e.target.value)}
+              className="block max-h-48 min-h-[calc(3lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+              onChange={(e) => {
+                setDraft(e.target.value);
+                // it grows with what's typed, up to its max-height
+                e.target.style.height = "auto";
+                e.target.style.height = `${e.target.scrollHeight}px`;
+              }}
             />
-            <div className="flex items-center gap-2 p-2 text-muted-foreground">
+            <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
               <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
               <output
                 className={cn(
@@ -348,10 +426,14 @@ export function App() {
                 type="submit"
                 disabled={busy}
                 aria-keyshortcuts="Meta+Enter Control+Enter"
-                className="h-11 gap-2.5 rounded-[10px] px-4.5 text-xs font-semibold narrow:ml-auto narrow:px-5.5"
+                className="h-11 gap-3 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
               >
-                Send
-                <kbd className="font-normal text-background/55 narrow:hidden">{MOD}↵</kbd>
+                <span className="narrow:sr-only">Send</span>
+                <ArrowUp className="hidden size-5 narrow:block" />
+                <Kbd className="h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70 narrow:hidden">
+                  {MAC ? <Command className="size-3.5" /> : "Ctrl"}
+                  <CornerDownLeft className="size-3.5" />
+                </Kbd>
               </Button>
             </div>
           </div>
@@ -420,7 +502,17 @@ function Weights({
         onPick={(q) => go(model, q)}
         disabled={disabled}
       />
-      <p className="leading-relaxed text-muted-foreground">{QUANT_NOTES[quant]} Changing it reloads the model.</p>
+      {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
+      <div className="grid">
+        {([0, 8, 4] as Quant[]).map((q) => (
+          <p
+            key={q}
+            className={cn("[grid-area:1/1] leading-relaxed text-muted-foreground", q !== quant && "invisible")}
+          >
+            {QUANT_NOTES[q]} Changing it reloads the model.
+          </p>
+        ))}
+      </div>
     </fieldset>
   );
 }
@@ -445,10 +537,10 @@ function Settings({
           type="button"
           variant="ghost"
           aria-label={`Reply settings: temperature ${t}, up to ${max} tokens`}
-          className="h-11 gap-2 rounded-[10px] px-2.5 text-xs font-normal text-soft hover:bg-secondary dark:hover:bg-secondary"
+          className="h-11 gap-2.5 rounded-[10px] px-3 text-xs font-normal text-soft hover:bg-secondary narrow:order-1 narrow:size-11 narrow:p-0 dark:hover:bg-secondary"
         >
-          <SlidersHorizontal className="size-4" />
-          <span className="tabular-nums">
+          <SlidersHorizontal className="size-[18px] narrow:size-5" />
+          <span className="tabular-nums narrow:hidden">
             <span className="narrow:hidden">Temperature </span>
             {t}, <span className="narrow:hidden">up to </span>
             {max} tokens
@@ -491,7 +583,7 @@ function Credits({ className }: { className?: string }) {
   return (
     <p
       className={cn(
-        "flex flex-wrap gap-x-5.5 text-soft [&_a]:inline-flex [&_a]:min-h-11 [&_a]:items-center [&_a]:gap-2 [&_a:hover]:text-foreground [&_svg]:size-3.5",
+        "flex flex-wrap gap-x-5.5 text-soft [&_a]:inline-flex [&_a]:min-h-11 [&_a]:items-center [&_a]:gap-2 [&_a:hover]:text-foreground [&_svg]:size-4",
         className,
       )}
     >

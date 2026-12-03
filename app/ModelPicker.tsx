@@ -65,7 +65,11 @@ async function catalog(q: string, quant: number): Promise<Row[] | string> {
 }
 
 // load a model: a fresh page gets a fresh GPU device
-export const go = (id: string, quant: number) => (location.search = `?model=${encodeURIComponent(id)}&quant=${quant}`);
+// another model or weights: the URL says what's loaded, and App boots it in place on popstate (back and forward too)
+export const go = (id: string, quant: number) => {
+  history.pushState(null, "", `?model=${encodeURIComponent(id)}&quant=${quant}`);
+  dispatchEvent(new PopStateEvent("popstate"));
+};
 const gbText = (gb: number) => `${gb.toFixed(gb < 1 ? 2 : 1)} GB`;
 
 // marks the model that's loaded; keeps the other rows' names aligned with it
@@ -84,7 +88,8 @@ function RepoId({ id }: { id: string }) {
 }
 
 // The model, as a button that opens a searchable list; children go under the list (the weights, on a phone).
-export function ModelPicker({ model, quant, children }: { model: string; quant: number; children?: ReactNode }) {
+// sub: a line under the name on phones, where the picker is the page's header
+export function ModelPicker({ model, quant, sub }: { model: string; quant: number; sub?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
@@ -124,7 +129,7 @@ export function ModelPicker({ model, quant, children }: { model: string; quant: 
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);
-  const pick = (id: string) => go(id, quant);
+  const pick = (id: string) => (setOpen(false), go(id, quant));
   const at = model.indexOf("/") + 1;
   const typed = q.trim(),
     asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
@@ -139,13 +144,16 @@ export function ModelPicker({ model, quant, children }: { model: string; quant: 
           aria-expanded={open}
           aria-controls="model-list"
           aria-label={`Model: ${model}`}
-          className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:py-2 narrow:pl-3 dark:bg-card dark:hover:bg-secondary"
+          className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
         >
           <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
-            <span className="text-xs text-muted-foreground">{model.slice(0, at)}</span>
-            <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[22px]">
+            <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
+            <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
               {model.slice(at)}
             </span>
+            {sub && (
+              <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">{sub}</span>
+            )}
           </span>
           <ChevronsUpDown className="size-4.5 text-soft" />
         </Button>
@@ -157,7 +165,12 @@ export function ModelPicker({ model, quant, children }: { model: string; quant: 
         className="w-[min(560px,calc(100vw-24px))] rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)]"
       >
         <Command shouldFilter={false}>
-          <CommandInput placeholder="Search Hugging Face models" value={q} onValueChange={setQ} />
+          <CommandInput
+            className="narrow:text-base"
+            placeholder="Search Hugging Face models"
+            value={q}
+            onValueChange={setQ}
+          />
           <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
             Weight sizes at {quant ? `${quant}-bit` : "16-bit"}. Models under 8B parameters.
           </p>
@@ -213,7 +226,6 @@ export function ModelPicker({ model, quant, children }: { model: string; quant: 
             )}
           </CommandList>
         </Command>
-        {children}
       </PopoverContent>
     </Popover>
   );
