@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ArrowUp,
   Command,
@@ -22,6 +22,10 @@ import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
 import { NoGpu } from "./NoGpu.tsx";
 import { go, ModelPicker } from "./ModelPicker.tsx";
+
+// the markdown renderer is about as big as the rest of the app: it loads on its own, from the start, alongside the model
+const md = import("./Markdown.tsx");
+const Markdown = lazy(() => md.then((m) => ({ default: m.Markdown })));
 
 const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
 const REPO = "https://github.com/kasvith/ullm";
@@ -57,14 +61,15 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
 };
 const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const ACTION = "h-10 gap-2 rounded-[9px] pr-4 pl-3 text-xs hover:bg-secondary [&_svg]:size-[18px]"; // New chat, Save, Resume
+const REPLY = "max-w-[62ch] font-serif text-lg leading-[1.65]";
 const KBD = "h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70"; // on the light Send button
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
 const repoName = (id: string) => id.split("/").pop()!;
 
-// tokens: replies generated here, shown token by token; note: how a reply ended, shown under it
-type Turn = Message & { tokens?: string[]; live?: boolean; note?: string };
+// live: the reply being written; note: how a reply ended, shown under it
+type Turn = Message & { live?: boolean; note?: string };
 type Status = { text: string; bad?: boolean };
 type Load = { got: number; total: number; resuming: boolean }; // weights streaming in
 const plain = (turns: Turn[]): Message[] => turns.map(({ role, content }) => ({ role, content })); // what templates and snapshots get
@@ -82,7 +87,7 @@ export function App() {
   const [failed, setFailed] = useState<string | null>(null); // why the first load failed
   const [noGpu, setNoGpu] = useState<NoWebGPU | null>(null); // no WebGPU: a screen of its own, with how to get it
   const [turns, setTurns] = useState<Turn[]>([]);
-  const [reply, setReply] = useState<string[] | null>(null); // tokens of the reply being generated
+  const [reply, setReply] = useState<string | null>(null); // the reply being generated
   const [rate, setRate] = useState<number | null>(null); // decode tokens/s of that reply, or of the last one
   const [busy, setBusy] = useState(true);
   const [load, setLoad] = useState<Load | null>({ got: 0, total: 0, resuming: false }); // null when idle
@@ -200,17 +205,16 @@ export function App() {
     if (input.current) input.current.style.height = "";
     setBusy(true);
     setTurns(convo);
-    setReply([]);
+    setReply("");
     setStatus({ text: "" });
     stop.current = false;
-    const tokens: string[] = [];
+    let text = "";
     let t = 0,
       n = 0, // rate counts decode only, from the first token
       tps = 0;
     try {
       for await (const s of llm.generate(prompt(convo), { temp, max })) {
-        tokens.push(s);
-        setReply([...tokens]);
+        setReply((text += s));
         if (!n++) t = performance.now();
         else setRate((tps = (n - 1) / ((performance.now() - t) / 1e3)));
         // leaving the loop ends the generator where it waits; the next reply's prefill re-syncs the KV to the text kept
@@ -221,7 +225,7 @@ export function App() {
         : n >= max
           ? `${n} tokens: the longest reply allowed`
           : `${n} tokens at ${tps.toFixed(0)} tokens/s`;
-      setTurns([...convo, { role: "assistant", content: tokens.join(""), tokens, note }]);
+      setTurns([...convo, { role: "assistant", content: text, note }]);
     } catch (err) {
       setTurns(turns); // drop the failed turn, give the text back
       setDraft(msg);
@@ -257,9 +261,9 @@ export function App() {
     setBusy(false);
   }
 
-  // The live reply sits where its finished turn will, so the same element just drops `live` and its marks fade.
+  // The live reply sits where its finished turn will, so the same element just drops `live` and its cursor.
   const line = (!status.bad && status.text) || (rate != null ? `${rate.toFixed(0)} tokens/s in the last reply` : "");
-  const shown: Turn[] = reply ? [...turns, { role: "assistant", content: "", tokens: reply, live: true }] : turns;
+  const shown: Turn[] = writing ? [...turns, { role: "assistant", content: reply, live: true }] : turns;
   const progress = load ? (load.total ? load.got / load.total : 0) : llm ? 1 : 0;
   const fileBits = llm?.meta["config.json"]?.torch_dtype === "float32" ? "32-bit" : "16-bit"; // quant 0 keeps the files' type
   const fact = load
@@ -325,7 +329,7 @@ export function App() {
           progress={progress}
           loading={!!load}
           bits={quant || 16}
-          active={!!reply}
+          active={writing}
           className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
         />
         <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:sr-only">
@@ -357,7 +361,7 @@ export function App() {
             <ModelPicker
               model={model}
               quant={quant}
-              sub={reply && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
+              sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
             />
             <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">
               {/* the block holds two lines of this (77px: 2 × 25.5, the gap, the speed line), so a fact that wraps
@@ -441,17 +445,11 @@ export function App() {
                     {m.content}
                   </p>
                 ) : (
-                  // a reply streams in with every other token marked, then settles into plain text
+                  // markdown, its new words marked in amber as they come (plain text, should the renderer be late)
                   <Fragment key={i}>
-                    <div
-                      className={cn(
-                        "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
-                        m.live &&
-                          "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
-                      )}
-                    >
-                      {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
-                    </div>
+                    <Suspense fallback={<p className={REPLY}>{m.content}</p>}>
+                      <Markdown text={m.content} live={m.live} className={REPLY} />
+                    </Suspense>
                     {m.note && <p className="mt-2 text-[11px] text-muted-foreground">{m.note}</p>}
                   </Fragment>
                 ),
