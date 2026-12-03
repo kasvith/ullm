@@ -32,6 +32,7 @@ export type BootOptions = {
   /** HF repo id ("Qwen/Qwen3-0.6B") or a base URL/path ending in the repo's files */
   model?: string;
   hf?: string;
+  /** context length in tokens; default: as long as the model takes, within a GPU memory budget for the KV cache */
   ctx?: number;
   /** store matrices as 8-bit or 4-bit integers (quantized on the GPU while loading); default: as the files have them */
   quant?: 0 | 4 | 8;
@@ -44,7 +45,7 @@ export type Runtime = Awaited<ReturnType<typeof boot>>;
 
 type Exports = {
   memory: WebAssembly.Memory;
-  init(ctx: number, bits: number, sg: number): void;
+  init(ctx: number, bits: number, sg: number, budget: number): number;
   inbuf(n: number): number;
   tokenize(): number;
   prompt(): number;
@@ -79,7 +80,7 @@ export async function boot({
   wasm = "/ullm.wasm",
   model = "",
   hf = "https://huggingface.co",
-  ctx = 2048,
+  ctx = 0,
   quant = 0,
   onProgress = () => {},
   snap,
@@ -229,7 +230,10 @@ export async function boot({
   const ex = instance.exports as unknown as Exports;
   mem = ex.memory;
   try {
-    ex.init(ctx, quant, device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0);
+    // ponytail: WebGPU tells nothing of GPU memory, so the KV cache gets a quarter of the largest buffer allowed (1 GB
+    // on an M1); a real figure if browsers ever give one
+    const sg = device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0;
+    ctx = ex.init(ctx, quant, sg, device.limits.maxBufferSize / 4);
   } catch (e) {
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
@@ -467,6 +471,7 @@ export async function boot({
     device,
     model,
     quant,
+    ctx, // context length, in tokens
     params,
     gpuBytes,
     compat, // WebGPU in compatibility mode

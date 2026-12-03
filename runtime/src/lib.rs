@@ -332,8 +332,10 @@ fn rope_table(cfg: &J, rd: u32, ctx: u32) -> Vec<f32> {
     cs
 }
 
+/// ctx: context length in tokens; 0: as long as a KV cache within `budget` bytes allows (at least 2048), up to what
+/// the model takes. Returns the ctx it got.
 #[unsafe(no_mangle)]
-pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
+pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     std::panic::set_hook(Box::new(|i| log(&format!("panic: {i}"))));
 
     let cfg = read_json("config.json").expect("config.json missing");
@@ -360,6 +362,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
     let rd = if pf.is_null() { hd } else { (hd as f64 * pf.num()).round() as u32 }; // rotary dims: the first rd of a head
     let (half, kvd) = (rd / 2, nkv * hd);
     let eps = cfg.get(if ln { "layer_norm_eps" } else { "rms_norm_eps" }).num() as f32;
+    let ctx = if ctx > 0 { ctx } else { ((budget / (layers * 2 * kvd * 2) as f64) as u32).max(2048) }; // f16 K and V rows
     let mut ctx = match cfg.get("max_position_embeddings") {
         J::Num(m) => ctx.min(*m as u32),
         _ => ctx,
@@ -644,6 +647,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         r.pre.len()
     ));
     unsafe { RT = Some(r) };
+    ctx
 }
 
 /// Scratch buffer the host writes text into.
