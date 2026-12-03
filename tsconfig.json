@@ -16,5 +16,5 @@
     "noImplicitOverride": true,
     "paths": { "@/*": ["./app/*"] }
   },
-  "exclude": ["node_modules", "models", "runtime/target"]
+  "exclude": ["node_modules", "models", "runtime/target", ".claude"]
 }

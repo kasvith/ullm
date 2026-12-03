@@ -5,4 +5,5 @@ models/
 *.ullm
 .DS_Store
 .wrangler/
+.claude/worktrees/
 bench.json
