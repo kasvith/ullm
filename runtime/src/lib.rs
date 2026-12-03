@@ -74,17 +74,19 @@ fn dtype_wgsl(dtype: &str) -> &'static str {
 }
 
 // 16-byte weight loads (vec4u), PER weights each: unq(w, j) = weight j of one, dotq(w, xs) = its dot product with
-// the x it multiplies (matvec's XS: PER / 4 vec4s). Both still to be multiplied by the chunk's scale: `scale`, an expression in chunk
+// the x it multiplies (matvec's XS: PER / 4 vec4s), which matvec has multiplied by `xsc` (an expression in j, for vec4 j
+// of the chunk) first. Both still to be multiplied by the chunk's scale: `scale`, an expression in chunk
 // index k of buffer B. Quantized (Q8, Q4): a chunk is one group, its f16 scale after the QOFF chunks (quant.wgsl).
 #[derive(Clone, Copy)]
 struct Quad {
     per: u32,
     unq: &'static str,
     dotq: &'static str,
+    xsc: &'static str,
     scale: &'static str,
 }
 fn dtype_quad(dtype: &str) -> Quad {
-    let raw = |per, unq, dotq| Quad { per, unq, dotq, scale: "1.0" };
+    let raw = |per, unq, dotq| Quad { per, unq, dotq, xsc: "vec4f(1.0)", scale: "1.0" };
     match dtype {
         "BF16" => raw(
             8,
@@ -108,14 +110,19 @@ const Q8: Quad = Quad {
     unq: "const PER = 16u;\nfn unq(w: vec4u, j: u32) -> f32 { return f32(unpack4xI8(w[j / 4u])[j % 4u]); }",
     dotq: "fn d8(u: u32, x: vec4f) -> f32 { return dot(vec4f(unpack4xI8(u)), x); }\n\
            fn dotq(w: vec4u, xs: XS) -> f32 { return d8(w.x, xs[0]) + d8(w.y, xs[1]) + d8(w.z, xs[2]) + d8(w.w, xs[3]); }",
+    xsc: "vec4f(1.0)",
     scale: QSCALE,
 };
-// 32 nibbles, 8 per u32: its bytes' low nibbles, then their high ones; stored + 8
+// 32 nibbles, 8 per u32: its bytes' low nibbles, then their high ones; stored + 8. dotq masks each nibble where it
+// lies, n * 2^s, without shifting it down: x comes pre-scaled by 2^-s (xsc; even vec4s meet low nibbles, odd ones high),
+// so (n * 2^s - 8 * 2^s) * (x * 2^-s) is exactly (n - 8) * x. A mask and a convert per weight instead of
+// unpack4xU8's shift, mask and convert: Qwen2.5-0.5B q4 decode 4.25 -> 3.95 GPU ms per token (M1 Pro).
 const Q4: Quad = Quad {
     per: 32,
     unq: "const PER = 32u;\nfn unq(w: vec4u, j: u32) -> f32 { let e = j % 8u; return f32((w[j / 8u] >> (8u * (e % 4u) + 4u * (e / 4u))) & 15u) - 8.0; }",
-    dotq: "fn d4(u: u32, x0: vec4f, x1: vec4f) -> f32 { return dot(vec4f(unpack4xU8(u & 0x0f0f0f0fu)) - 8.0, x0) + dot(vec4f(unpack4xU8((u >> 4u) & 0x0f0f0f0fu)) - 8.0, x1); }\n\
+    dotq: "fn d4(u: u32, x0: vec4f, x1: vec4f) -> f32 { let v = vec4u(u); return dot(vec4f(v & vec4u(0xfu, 0xf00u, 0xf0000u, 0xf000000u)) - vec4f(8.0, 0x1p11, 0x1p19, 0x1p27), x0) + dot(vec4f(v & vec4u(0xf0u, 0xf000u, 0xf00000u, 0xf0000000u)) - vec4f(0x1p7, 0x1p15, 0x1p23, 0x1p31), x1); }\n\
            fn dotq(w: vec4u, xs: XS) -> f32 { return d4(w.x, xs[0], xs[1]) + d4(w.y, xs[2], xs[3]) + d4(w.z, xs[4], xs[5]) + d4(w.w, xs[6], xs[7]); }",
+    xsc: "select(vec4f(1.0, 0x1p-8, 0x1p-16, 0x1p-24), vec4f(0x1p-4, 0x1p-12, 0x1p-20, 0x1p-28), (j & 1u) == 1u)",
     scale: QSCALE,
 };
 
@@ -254,7 +261,7 @@ impl Rt {
             "const SEG = 1u;\nfn lanesum(v: vec3f) -> vec3f { return v; }".into()
         };
         let tq = (cols / w.quad.per).min(2048 / w.quad.per); // x tiles: 8 KB
-        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}", w.quad.dotq));
+        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}\nfn xsc(j: u32) -> vec4f {{ return {}; }}", w.quad.dotq, w.quad.xsc));
         let wgs = rows.div_ceil(256 / lpr);
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }

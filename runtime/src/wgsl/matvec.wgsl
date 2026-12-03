@@ -1,13 +1,14 @@
 // matvec: y[r] (+)= W[r,:] . x + bias(r), or with GLU: y[r] = act(W[r,:] . x) * (U[r,:] . x). Not adding:
 // y[r] = act(W[r,:] . x + bias(r)) (act: the identity unless asked for)
 // x goes through workgroup memory, in tiles of TQ chunks' worth: loaded once per workgroup instead of once per row.
-// NORM: times the norm weights, its squares summed on the way; the RMS scale lands on the reduced dot product. Stored
-// transposed (vec4 j of chunk i at j * TQ + i), so a row's lanes read consecutive vec4s.
+// NORM: times the norm weights, its squares summed on the way; the RMS scale lands on the reduced dot product. Then
+// times xsc, the pre-scaling dotq expects. Stored transposed (vec4 j of chunk i at j * TQ + i), so a row's lanes read
+// consecutive vec4s.
 // LPR lanes per row, 16-byte weight loads; 2D grid past 65535 workgroups. A row's lanes are summed by lanesum (with
 // subgroups: a shuffle butterfly over SEG = LPR lanes, which a subgroup holds as consecutive invocations), then per
 // SEG lanes in the epilogue (without: SEG = 1).
 // consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, LPR, SEG, ADD, GLU, NORM, EPS.
-// prelude: PER, dotq, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum
+// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
@@ -28,7 +29,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     for (var v = t; v < tq * P4; v += 256u) {
       let xv = x[c0 * P4 + v];
       if (NORM) { s.z += dot(xv, xv); }
-      xw[(v % P4) * TQ + v / P4] = xv * nw(c0 * P4 + v);
+      xw[(v % P4) * TQ + v / P4] = xv * nw(c0 * P4 + v) * xsc(v % P4);
     }
     workgroupBarrier();
     for (var i = lane; i < tq; i += LPR) {
