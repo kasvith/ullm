@@ -6,5 +6,9 @@
   "name": "ullm",
   "compatibility_date": "2026-12-03",
   "assets": { "not_found_handling": "single-page-application" },
-  "routes": [{ "pattern": "ullm.kasvith.me", "custom_domain": true }]
+  "routes": [{ "pattern": "ullm.kasvith.me", "custom_domain": true }],
+  // branch builds deploy as Previews (`wrangler preview`), each at https://<branch>-ullm.<subdomain>.workers.dev; no
+  // bindings, so nothing in them differs from production
+  "preview_urls": true,
+  "previews": {}
 }
