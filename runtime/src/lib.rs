@@ -153,6 +153,7 @@ struct Rt {
     best_buf: u32, // argmax of the logits, computed on the GPU
     best: [u32; 2], // its readbacks: sample() takes best[cur]; a step run ahead reads into the other
     cur: usize,
+    prompt: usize, // hist[..prompt] came as a prompt: it runs through the prefill program, even a token alone (below)
     ahead: bool, // the GPU has run hist[pos] ahead, on its own argmax: the token sample() is about to pick (greedy)
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
     act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
@@ -507,6 +508,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         best_buf: buf(4),
         best: [0; 2],
         cur: 0,
+        prompt: 0,
         ahead: false,
         sg,
         act,
@@ -716,6 +718,7 @@ fn context(ids: Vec<u32>) -> i32 {
     }
     let keep = r.hist[..r.pos].iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
     r.hist = ids;
+    r.prompt = r.hist.len();
     r.pos = keep;
     r.ahead = false;
     (r.hist.len() - keep) as i32
@@ -751,6 +754,7 @@ pub extern "C" fn load() -> i32 {
     }
     r.rng = v[1] as u64 | (v[2] as u64) << 32;
     r.hist = v[3..].to_vec();
+    r.prompt = 0;
     r.pos = (v[0] as usize).min(r.hist.len().saturating_sub(1)); // the last token runs again: its argmax isn't saved
     r.ahead = false;
     0
@@ -760,11 +764,13 @@ pub extern "C" fn load() -> i32 {
 pub extern "C" fn reset() {
     let r = rt();
     r.hist.clear();
+    r.prompt = 0;
     r.pos = 0;
     r.ahead = false;
 }
 
-/// Run the next unprocessed tokens: one (decode), or a chunk of up to CHUNK through the prefill program.
+/// Run the next unprocessed tokens: a generated one (decode), or a prompt's, up to CHUNK through the prefill
+/// program.
 /// Returns 1 when that was the last of them, after starting the readback of the next token's logits
 /// (logits = 0: just the GPU's argmax): host awaits it, then calls sample().
 #[unsafe(no_mangle)]
@@ -781,7 +787,10 @@ pub extern "C" fn forward(logits: u32) -> i32 {
     }
     let n = (r.hist.len() - r.pos).min(CHUNK as usize);
     let params = [&[r.pos as u32, n as u32], &r.hist[r.pos..r.pos + n]].concat();
-    let prog = if n > 1 { &r.pre } else { &r.prog };
+    // A prompt's tokens all go through the prefill program, the last one too when it runs alone (a prompt cached
+    // but for its last token, or one CHUNK·k + 1 long): decode's kernels round differently, so the same prompt would
+    // otherwise answer differently depending on how much of it was cached. Generated tokens go through decode.
+    let prog = if n > 1 || r.pos < r.prompt { &r.pre } else { &r.prog };
     unsafe {
         gpu_write(r.params, 0, params.as_ptr() as *const u8, params.len() * 4);
         gpu_run(prog.as_ptr() as *const u32, prog.len());

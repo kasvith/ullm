@@ -24,8 +24,8 @@ The browser is for UI work. There is no test runner:
 
 - `bun run check:models` (check/models.ts) runs check/checks.ts for each ref's model, each in a process of its own: one
   line per model, exit 1 if any fails. A model's tokenizer, chat template, greedy generation and a long multi-chunk
-  prompt are compared token for token with `check/refs/<org>__<repo>.json`. Then a snapshot is resumed in a fresh
-  runtime and must continue exactly.
+  prompt are compared token for token with `check/refs/<org>__<repo>.json`. The same prompt again, its KV cached, must
+  leave the KV cache bit for bit the same. Then a snapshot is resumed in a fresh runtime and must continue exactly.
 - `--quant 8` or `--quant 4`: weights quantized, checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight
   `-tiny` models are skipped there.
 - `bun run bench` (check/bench.ts): load time, prefill tok/s (~350 and 1500 tokens) and decode tok/s (short, and 1500
