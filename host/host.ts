@@ -55,6 +55,7 @@ type Exports = {
   load(): number;
   reset(): void;
   forward(logits: number): number;
+  run_ahead(): number;
   sample(temp: number, topK: number): number;
   seed(s: number): void;
   out_ptr(): number;
@@ -123,10 +124,9 @@ export async function boot({
   total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   const named = (n: string) => files.find((f) => f.name === n);
 
-  let mem: WebAssembly.Memory,
-    staging: GPUBuffer | undefined,
-    pending: Promise<void> | undefined,
-    panic: string | undefined;
+  let mem: WebAssembly.Memory, panic: string | undefined;
+  const reads: Promise<void>[] = [], // readbacks in flight, oldest first
+    staged: GPUBuffer[] = []; // their staging buffers, once free
   let lastRun: Uint32Array | undefined; // the last program run, for profile()
   const ahead = new Map<string, { prog: Uint32Array; cb: GPUCommandBuffer }>(); // per program: its next run's commands
   const bufs: GPUBuffer[] = [],
@@ -210,16 +210,21 @@ export async function boot({
       ahead.set(key, { prog: lastRun, cb: encode(lastRun) });
     },
     gpu_read: (b: number, p: number, n: number) => {
-      if (!staging || staging.size < n)
-        staging = device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      const st = staging,
+      const i = staged.findIndex((s) => s.size >= n),
+        st =
+          i < 0
+            ? device.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+            : staged.splice(i, 1)[0]!,
         e = device.createCommandEncoder();
       e.copyBufferToBuffer(bufs[b]!, 0, st, 0, n);
       device.queue.submit([e.finish()]);
-      pending = st.mapAsync(GPUMapMode.READ, 0, n).then(() => {
-        u8(p, n).set(new Uint8Array(st.getMappedRange(0, n)));
-        st.unmap();
-      });
+      reads.push(
+        st.mapAsync(GPUMapMode.READ, 0, n).then(() => {
+          u8(p, n).set(new Uint8Array(st.getMappedRange(0, n)));
+          st.unmap();
+          staged.push(st);
+        }),
+      );
     },
   };
 
@@ -321,13 +326,21 @@ export async function boot({
       console.debug(`ullm: prefill ${todo} new tokens`);
     }
     const d = new TextDecoder();
-    for (let i = 0; i < max; i++) {
-      while (!ex.forward(+(temp > 0))); // greedy reads back only the GPU's argmax
-      await pending;
-      const id = ex.sample(temp, topK);
-      if (id < 0) break;
-      ids?.push(id);
-      yield d.decode(out(), { stream: true });
+    try {
+      for (let i = 0; i < max; i++) {
+        while (!ex.forward(+(temp > 0))); // greedy reads back only the GPU's argmax
+        // greedy: the GPU starts the next step on its own argmax right away, while this one's is read back
+        if (temp <= 0 && i + 1 < max) ex.run_ahead();
+        await reads.shift();
+        const id = ex.sample(temp, topK);
+        if (id < 0) break;
+        ids?.push(id);
+        yield d.decode(out(), { stream: true });
+      }
+    } finally {
+      // a step run ahead past the end (an eos, or the caller stopped): its readback lands before this returns. After
+      // a stop it is the next token's argmax; after an eos the runtime has already dropped the step.
+      await Promise.all(reads.splice(0));
     }
     const tail = d.decode();
     if (tail) yield tail;
@@ -348,7 +361,7 @@ export async function boot({
   // One file: u64 header length, JSON header, then the parts it sizes (the KV rows in use, a buffer each) back to back.
   // Call between generate() steps. `app`: any JSON the frontend wants back on resume (e.g. its messages).
   async function snapshot(app: unknown = null) {
-    await pending;
+    await Promise.all(reads);
     const parts: Blob[] = [];
     for (const [b, n] of kv()) parts.push(await readBuf(bufs[b]!, n));
     const head: SnapHead = {

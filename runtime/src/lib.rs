@@ -144,7 +144,9 @@ struct Rt {
     logits_buf: u32,
     logits: Vec<f32>,
     best_buf: u32, // argmax of the logits, computed on the GPU
-    best: u32,
+    best: [u32; 2], // its readbacks: sample() takes best[cur]; a step run ahead reads into the other
+    cur: usize,
+    ahead: bool, // the GPU has run hist[pos] ahead, on its own argmax: the token sample() is about to pick (greedy)
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
     act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
     kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f16
@@ -498,7 +500,9 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         logits_buf: buf(vocab * 4),
         logits: vec![0.0; vocab as usize],
         best_buf: buf(4),
-        best: 0,
+        best: [0; 2],
+        cur: 0,
+        ahead: false,
         sg,
         act,
         kv: Vec::new(),
@@ -549,8 +553,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         include_str!("wgsl/embed.wgsl"),
         &format!("{dims}\nconst QOFF = {}u;\n{}\nfn sw(k: u32) -> f32 {{ return {}; }}", embed.groups, embed.quad.unq, embed.quad.scale.replace("B[", "W[")),
     );
-    r.op(k_embed, &[p, embed.buf, x], d.div_ceil(64), 1);
-    r.op_pre(k_embed, &[p, embed.buf, xs], d.div_ceil(64), c);
+    r.op(k_embed, &[p, embed.buf, x, r.best_buf], d.div_ceil(64), 1);
+    r.op_pre(k_embed, &[p, embed.buf, xs, r.best_buf], d.div_ceil(64), c);
     for l in 0..layers {
         let name = |s: &str| format!("model.layers.{l}.{s}");
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
@@ -698,6 +702,7 @@ fn context(ids: Vec<u32>) -> i32 {
     let keep = r.hist[..r.pos].iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
     r.hist = ids;
     r.pos = keep;
+    r.ahead = false;
     (r.hist.len() - keep) as i32
 }
 
@@ -729,9 +734,10 @@ pub extern "C" fn load() -> i32 {
     if v.len() < 3 || v.len() - 3 >= r.ctx || v[0] as usize > v.len() - 3 {
         return -1;
     }
-    r.pos = v[0] as usize;
     r.rng = v[1] as u64 | (v[2] as u64) << 32;
     r.hist = v[3..].to_vec();
+    r.pos = (v[0] as usize).min(r.hist.len().saturating_sub(1)); // the last token runs again: its argmax isn't saved
+    r.ahead = false;
     0
 }
 
@@ -740,6 +746,7 @@ pub extern "C" fn reset() {
     let r = rt();
     r.hist.clear();
     r.pos = 0;
+    r.ahead = false;
 }
 
 /// Run the next unprocessed tokens: one (decode), or a chunk of up to CHUNK through the prefill program.
@@ -748,6 +755,12 @@ pub extern "C" fn reset() {
 #[unsafe(no_mangle)]
 pub extern "C" fn forward(logits: u32) -> i32 {
     let r = rt();
+    if logits != 0 && r.pos > 0 && r.pos == r.hist.len() {
+        // the last token's step ran without its logits read back (run ahead, or before an eos), or a step run ahead
+        // has written over them since: run it again
+        r.ahead = false;
+        r.pos -= 1;
+    }
     if r.pos >= r.hist.len() {
         return 1;
     }
@@ -763,9 +776,28 @@ pub extern "C" fn forward(logits: u32) -> i32 {
         return 0;
     }
     match logits {
-        0 => unsafe { gpu_read(r.best_buf, &raw mut r.best as *mut u8, 4) }, // greedy: the GPU's argmax is all sample() needs
+        0 => unsafe { gpu_read(r.best_buf, &raw mut r.best[r.cur] as *mut u8, 4) }, // greedy: the GPU's argmax is all sample() needs
         _ => unsafe { gpu_read(r.logits_buf, r.logits.as_mut_ptr() as *mut u8, r.logits.len() * 4) },
     }
+    1
+}
+
+/// Greedy decoding, once forward() has started reading back the argmax: run the next step now, on the GPU's own copy
+/// of that argmax (embed reads it when the token is ~0), so the GPU is busy while the host waits for the readback.
+/// Its argmax is read back into the other slot. Returns 0 if there is nothing to run ahead.
+#[unsafe(no_mangle)]
+pub extern "C" fn run_ahead() -> i32 {
+    let r = rt();
+    if r.ahead || r.pos == 0 || r.pos != r.hist.len() || r.pos + 1 >= r.ctx {
+        return 0;
+    }
+    let params = [r.pos as u32, 1, u32::MAX];
+    unsafe {
+        gpu_write(r.params, 0, params.as_ptr() as *const u8, params.len() * 4);
+        gpu_run(r.prog.as_ptr() as *const u32, r.prog.len());
+        gpu_read(r.best_buf, &raw mut r.best[r.cur ^ 1] as *mut u8, 4);
+    }
+    r.ahead = true;
     1
 }
 
@@ -775,7 +807,7 @@ pub extern "C" fn sample(temp: f32, top_k: u32) -> i32 {
     let r = rt();
     let lg = &r.logits;
     let id = if temp <= 0.0 {
-        r.best as usize
+        r.best[r.cur] as usize
     } else {
         let mut ix: Vec<usize> = (0..lg.len()).collect();
         let k = (top_k as usize).clamp(1, ix.len());
@@ -801,6 +833,12 @@ pub extern "C" fn sample(temp: f32, top_k: u32) -> i32 {
         return -1;
     }
     r.hist.push(id);
+    if r.ahead {
+        // run_ahead() ran this very token (the argmax it was read from): its step is done, and the next one's is coming
+        r.ahead = false;
+        r.pos += 1;
+        r.cur ^= 1;
+    }
     r.out = r.tok.vocab.get(id as usize).cloned().unwrap_or_default(); // padded vocab rows have no text
     id as i32
 }
