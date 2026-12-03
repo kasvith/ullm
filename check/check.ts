@@ -23,7 +23,7 @@ const q = new URLSearchParams(location.search),
   model = q.get("model"),
   quant = +(q.get("quant") ?? 0) as 0 | 4 | 8;
 // What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
-// which 4 bits are too few for). A broken one gets near 0.
+// which 4 bits are too few for; Phi-1.5 0.94). A broken one gets near 0.
 const AGREE = { 8: 0.9, 4: 0.5 };
 const out = document.getElementById("out")!;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -38,6 +38,7 @@ if (model) {
   let pass = true;
   for (const f of (await (await fetch("/check/refs.json")).json()) as string[]) {
     const m = f.slice(0, -5).replace("__", "/");
+    if (quant && m.endsWith("-tiny")) continue; // random weights (check/tiny.py): nothing for 4 or 8 bits to keep
     out.textContent = rows.concat(`${m} …`).join("\n");
     const frame = document.body.appendChild(document.createElement("iframe"));
     frame.hidden = true;
