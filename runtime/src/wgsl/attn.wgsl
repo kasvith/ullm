@@ -10,7 +10,8 @@
 // the split's weighted V sum, max and sum of exps, for attnmerge.
 // A split goes through its positions in tiles of 256: a thread scores one, then each of L x G threads (a vec4 of the
 // head's dims, a group of positions) folds its group's scores and V rows into an online softmax of its own. No
-// reductions until the groups merge at the end: few barriers is what keeps this short, not fewer FLOPs.
+// reductions until the groups merge at the end: it is latency-bound, so few barriers and loads in flight together
+// are what keep it short, not fewer FLOPs.
 // consts: HD, HALF, NH, KVD, QKVR, GRP, SCALE, PREP, QKNORM, EPS, S. prelude: nq, nk (norm weights); KV, kv4, kvw
 // (the cache's vec4s: stored type, and to / from vec4f)
 @group(0) @binding(0) var<storage, read> p: array<u32>;          // [pos0, n, tokens]
@@ -94,14 +95,30 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     }
     workgroupBarrier();
     if (g < G) {
-      for (var jj = g; jj < min(256u, b - j0); jj += G) {
-        let sc = s[jj];
-        let mn = max(m, sc);
-        let c = exp(m - mn);
-        let pe = exp(sc - mn);
-        z = z * c + pe;
-        av = av * c + pe * kv4(vc[(j0 + jj) * KV4 + ko + e]);
-        m = mn;
+      // the group's max in this tile first, so a position costs one exp; then its V rows four at a time, so their
+      // loads are in flight together
+      let lim = min(256u, b - j0);
+      var mn = m;
+      for (var jj = g; jj < lim; jj += G) { mn = max(mn, s[jj]); }
+      let c = exp(m - mn);
+      z *= c;
+      av *= c;
+      m = mn;
+      let vb = j0 * KV4 + ko + e;
+      var jj = g;
+      for (; jj + 3u * G < lim; jj += 4u * G) {
+        let v0 = kv4(vc[vb + jj * KV4]);
+        let v1 = kv4(vc[vb + (jj + G) * KV4]);
+        let v2 = kv4(vc[vb + (jj + 2u * G) * KV4]);
+        let v3 = kv4(vc[vb + (jj + 3u * G) * KV4]);
+        let pe = exp(vec4f(s[jj], s[jj + G], s[jj + 2u * G], s[jj + 3u * G]) - m);
+        z += pe.x + pe.y + pe.z + pe.w;
+        av += pe.x * v0 + pe.y * v1 + pe.z * v2 + pe.w * v3;
+      }
+      for (; jj < lim; jj += G) {
+        let pe = exp(s[jj] - m);
+        z += pe;
+        av += pe * kv4(vc[vb + jj * KV4]);
       }
     }
     workgroupBarrier();
