@@ -1,6 +1,6 @@
 // ullm's dev endpoints, served next to Vite's own:
 //  /ullm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
-//  /hf/<org>/<repo>/resolve/main/<file>   HF mirror: served from models/hf/, fetched + saved on first use
+//  /hf/<org>/<repo>/resolve/<main or a commit>/<file>   HF mirror: served from models/hf/, fetched + saved on first use
 //  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
 //  /check/refs.json   the reference files the check page compares against
 //  /check             -> /check/ (the check page)
@@ -32,19 +32,33 @@ function send(res: ServerResponse, status: number, body: string, type = "text/pl
   res.writeHead(status, { "content-type": type }).end(body);
 }
 
-async function file(res: ServerResponse, path: string, type?: string) {
-  res.writeHead(200, { "content-length": statSync(path).size, ...(type && { "content-type": type }) });
+async function file(res: ServerResponse, path: string, headers = {}) {
+  res.writeHead(200, { "content-length": statSync(path).size, ...headers });
   await pipeline(createReadStream(path), res);
 }
 
+// main's commit, per repo, as HF says it (a HEAD, no download)
+const commits: Record<string, Promise<string | null>> = {};
+function commit(repo: string) {
+  return (commits[repo] ??= fetch(`https://huggingface.co/${repo}/resolve/main/config.json`, { method: "HEAD" }).then(
+    (r) => r.headers.get("x-repo-commit"),
+    () => null,
+  ));
+}
+
+// ponytail: one copy of each file, whatever commit it came from, served for any commit and said to be main's current
+// one (so snapshots pin a commit, and resume from the same files); a copy per commit if dev ever needs two
 async function hf(path: string, res: ServerResponse) {
-  const m = path.match(/^\/hf\/([\w.-]+\/[\w.-]+)\/resolve\/main\/([\w.-]+(?:\/[\w.-]+)*)$/);
+  const m = path.match(/^\/hf\/([\w.-]+\/[\w.-]+)\/resolve\/(main|[0-9a-f]{40})\/([\w.-]+(?:\/[\w.-]+)*)$/);
   if (!m || path.includes("..")) return send(res, 400, "bad path");
-  const [, repo, name] = m;
+  const [, repo, rev, name] = m;
+  // config.json says which commit it is from, as on HF
+  const sha = name === "config.json" && (rev === "main" ? await commit(repo!) : rev);
+  const tag = sha ? { "x-repo-commit": sha } : {};
   const local = `${root}/models/hf/${repo}/${name}`;
-  if (existsSync(local)) return file(res, local);
+  if (existsSync(local)) return file(res, local, tag);
   if (existsSync(`${local}.404`)) return send(res, 404, "not found"); // optional files most repos lack
-  const up = await fetch(`https://huggingface.co/${repo}/resolve/main/${name}`);
+  const up = await fetch(`https://huggingface.co/${repo}/resolve/${rev}/${name}`);
   await mkdir(dirname(local), { recursive: true });
   if (up.status === 404) return (await writeFile(`${local}.404`, ""), send(res, 404, "not found"));
   if (!up.ok || !up.body) return send(res, up.status, await up.text());
@@ -54,7 +68,7 @@ async function hf(path: string, res: ServerResponse) {
     .then(() => rename(`${local}.part`, local))
     .catch((e) => console.error(`hf: ${repo}/${name}: ${e}`));
   const n = up.headers.get("content-length");
-  res.writeHead(200, n ? { "content-length": n } : {});
+  res.writeHead(200, { ...(n && { "content-length": n }), ...tag });
   await pipeline(Readable.fromWeb(client as unknown as NodeStream), res).catch(() => {}); // the page stops reading once it has the tensors it needs
 }
 
@@ -102,7 +116,9 @@ export function ullm(): Plugin {
           if (path.startsWith("/hf/")) return await hf(path, res);
           if (path === "/ullm.wasm") {
             const err = cargo();
-            return err ? (console.error(err), send(res, 500, err)) : await file(res, wasm, "application/wasm");
+            return err
+              ? (console.error(err), send(res, 500, err))
+              : await file(res, wasm, { "content-type": "application/wasm" });
           }
         } catch (e) {
           return res.headersSent ? res.destroy() : send(res, 500, String(e));

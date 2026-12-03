@@ -62,10 +62,11 @@ type Exports = {
 // file bytes [off, off + n) -> buffer b at dst; with k: through kernel k instead, a 64 MB piece at a time (quant.wgsl:
 // dst is then the first group, gb file bytes per group, qoff where the scales start)
 type Upload = { b: number; off: number; n: number; dst: number; k?: number; gb?: number; qoff?: number };
-type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
+type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number; rev?: string };
 type SnapHead = {
   ullm: 2;
   model: string;
+  rev?: string; // the commit the weights came from (HF's x-repo-commit); none for a model from elsewhere
   ctx: number;
   quant: number;
   app: unknown;
@@ -107,12 +108,16 @@ export async function boot({
 
   const S = snap && (await unpack(snap));
   if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
+  let base = /^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`;
+  // a resume loads the weights it was saved with: from main while main is still that commit (so, usually, from the
+  // cache), else from that commit
+  if (S?.rev && (await cached(`${base}/config.json`)).headers.get("x-repo-commit") !== S.rev)
+    base = base.replace(/main$/, S.rev);
   // progress: weights bytes as they arrive, so a download shows from its first MB (total: once every shard has answered)
   let done = 0,
     total = 0;
-  const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`, (n) =>
-    onProgress("weights", (done += n), total),
-  );
+  const files = await fetchModel(base, (n) => onProgress("weights", (done += n), total));
+  const rev = files.find((f) => f.name === "config.json")!.rev;
   total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   const named = (n: string) => files.find((f) => f.name === n);
 
@@ -337,7 +342,6 @@ export async function boot({
 
   // One file: u64 header length, JSON header, then the parts it sizes (the KV rows in use, a buffer each) back to back.
   // Call between generate() steps. `app`: any JSON the frontend wants back on resume (e.g. its messages).
-  // ponytail: the model is named, not pinned: a repo whose weights change since makes a resume that runs, wrongly
   async function snapshot(app: unknown = null) {
     await pending;
     const parts: Blob[] = [];
@@ -345,6 +349,7 @@ export async function boot({
     const head: SnapHead = {
       ullm: 2,
       model,
+      rev,
       ctx,
       quant,
       app,
@@ -512,7 +517,8 @@ async function fetchModel(base: string, tick: (bytes: number) => void) {
   await Promise.all(
     SMALL.map(async (name) => {
       const r = await get(name);
-      if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()) });
+      const rev = r.headers.get("x-repo-commit") ?? undefined;
+      if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()), rev });
     }),
   );
   const named = (n: string) => files.find((f) => f.name === n);
