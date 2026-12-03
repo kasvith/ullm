@@ -66,6 +66,19 @@ function tips(api: boolean): { lead: string; steps: ReactNode[] } {
   // the browser has WebGPU, but no GPU came with it
   if (api) {
     const lead = "This browser has WebGPU, but it found no GPU it's allowed to use.";
+    if (chromium && linux)
+      return {
+        lead: `On Linux, ${name} turns WebGPU on only for some GPUs so far: Intel from Gen12, and NVIDIA's own driver on Wayland.`,
+        steps: [
+          <>
+            For other GPUs, turn on <Path>{scheme}flags/#enable-unsafe-webgpu</Path> and{" "}
+            <Path>{scheme}flags/#enable-vulkan</Path>, then relaunch {name}.
+          </>,
+          <>
+            <Path>{scheme}gpu</Path> lists the GPUs WebGPU can see, under Dawn Info.
+          </>,
+        ],
+      };
     if (chromium)
       return {
         lead,

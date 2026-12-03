@@ -83,7 +83,13 @@ export async function boot({
   onProgress = () => {},
   snap,
 }: BootOptions) {
-  const adapter = await navigator.gpu?.requestAdapter();
+  // Full WebGPU, else compatibility mode: what Chrome offers on GPUs it doesn't enable WebGPU for (on Linux, Intel
+  // before Gen12; NVIDIA on Mesa), over OpenGL ES. Same kernels and results, slower. A compat device starts with lower
+  // limits (4 storage buffers, 128 invocations), so ask for what the kernels use, up to what the adapter has.
+  let compat = false;
+  const adapter =
+    (await navigator.gpu?.requestAdapter()) ??
+    ((compat = true), await navigator.gpu?.requestAdapter({ featureLevel: "compatibility" }));
   if (!adapter) throw new NoWebGPU();
   const L = adapter.limits;
   const device = await adapter.requestDevice({
@@ -92,6 +98,9 @@ export async function boot({
       maxStorageBufferBindingSize: L.maxStorageBufferBindingSize,
       maxBufferSize: L.maxBufferSize,
       maxComputeWorkgroupStorageSize: L.maxComputeWorkgroupStorageSize,
+      maxStorageBuffersPerShaderStage: L.maxStorageBuffersPerShaderStage,
+      maxComputeInvocationsPerWorkgroup: L.maxComputeInvocationsPerWorkgroup,
+      maxComputeWorkgroupSizeX: L.maxComputeWorkgroupSizeX,
     },
   });
   device.onuncapturederror = (e) => console.error("gpu:", e.error.message);
@@ -449,6 +458,7 @@ export async function boot({
     quant,
     params,
     gpuBytes,
+    compat, // WebGPU in compatibility mode
   };
 }
 

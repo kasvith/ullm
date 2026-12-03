@@ -234,7 +234,7 @@ export function App() {
       ? `${load.resuming ? "Resuming" : "Loading onto your GPU"}: ${mb(load.got)} of ${mb(load.total)} MB.`
       : `${load.resuming ? "Resuming" : "Loading"}…`
     : llm
-      ? `${count(llm.params)} parameters in ${quant ? QUANTS[quant] : fileBits}: ${mb(llm.gpuBytes)} MB on your GPU.`
+      ? `${count(llm.params)} parameters in ${quant ? QUANTS[quant] : fileBits}: ${mb(llm.gpuBytes)} MB on your GPU${llm.compat ? ", in WebGPU's compatibility mode" : ""}.`
       : "Nothing loaded.";
   // the same, in the phone's header
   const short = load
