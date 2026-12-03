@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "streamdown/styles.css";
+@source "../node_modules/streamdown/dist/*.js";
 
 @custom-variant narrow (@media (max-width: 880px));
 
@@ -72,6 +74,11 @@
     0%, 55% { transform: translateY(0); opacity: 0.5; }
     100% { transform: translateY(40px); opacity: 0; }
   }
+}
+
+/* replies (app/Markdown.tsx): a word comes in marked, and settles */
+@keyframes sd-mark {
+  from { background-color: var(--mark); }
 }
 
 /* the visible viewport, kept by main.tsx (iOS shrinks only the visual viewport when the keyboard opens) */

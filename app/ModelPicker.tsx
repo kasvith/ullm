@@ -1,9 +1,10 @@
-import { Check, ChevronsUpDown } from "lucide-react";
+import { Check, ChevronsUpDown, HardDrive } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cachedModels } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Storage } from "./Storage.tsx";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
 // a causal LM, not gated (the /hf mirror has no token), plain float safetensors. Searches also list the rest, with why.
@@ -88,9 +89,20 @@ function RepoId({ id }: { id: string }) {
 }
 
 // The model, as a button that opens a searchable list; children go under the list (the weights, on a phone).
-// sub: a line under the name on phones, where the picker is the page's header
-export function ModelPicker({ model, quant, sub }: { model: string; quant: number; sub?: ReactNode }) {
+// sub: a line under the name on phones, where the picker is the page's header; onClear: after Clear all (Storage)
+export function ModelPicker({
+  model,
+  quant,
+  sub,
+  onClear,
+}: {
+  model: string;
+  quant: number;
+  sub?: ReactNode;
+  onClear: () => void;
+}) {
   const [open, setOpen] = useState(false);
+  const [kept, setKept] = useState(false); // the Storage dialog
   const [q, setQ] = useState("");
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
 
@@ -135,98 +147,115 @@ export function ModelPicker({ model, quant, sub }: { model: string; quant: numbe
     asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          variant="outline"
-          // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a button that opens a searchable list (ARIA combobox)
-          role="combobox"
-          aria-expanded={open}
-          aria-controls="model-list"
-          aria-label={`Model: ${model}`}
-          className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
-        >
-          <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
-            <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
-            <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
-              {model.slice(at)}
-            </span>
-            {sub && (
-              <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">{sub}</span>
-            )}
-          </span>
-          <ChevronsUpDown className="size-4.5 text-soft" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        side="top"
-        align="start"
-        sideOffset={10}
-        className="w-[min(560px,calc(100vw-24px))] rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)]"
-      >
-        <Command shouldFilter={false}>
-          <CommandInput
-            className="narrow:text-base"
-            placeholder="Search Hugging Face models"
-            value={q}
-            onValueChange={setQ}
-          />
-          <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
-            Weight sizes at {quant ? `${quant}-bit` : "16-bit"}. Models under 8B parameters.
-          </p>
-          <CommandList
-            id="model-list"
-            className="max-h-[min(380px,calc(var(--radix-popover-content-available-height)-110px))]"
+    <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <Button
+            variant="outline"
+            // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a button that opens a searchable list (ARIA combobox)
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="model-list"
+            aria-label={`Model: ${model}`}
+            className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
           >
-            {list.note && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{list.note}</p>}
-            {asTyped && (
-              <CommandGroup>
-                <CommandItem value={`load:${typed}`} onSelect={() => pick(typed)} className="h-11">
-                  <Current on={false} />
-                  Load {typed}
-                </CommandItem>
-              </CommandGroup>
-            )}
-            {list.local.length > 0 && (
-              <CommandGroup heading="Downloaded">
-                {list.local.map((r) => (
-                  <CommandItem key={r.id} value={r.id} disabled={!!r.why} onSelect={() => pick(r.id)} className="h-11">
-                    <Current on={r.id === model} />
-                    <RepoId id={r.id} />
-                    <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                      {r.why || gbText(r.gb * ON_GPU[quant]!)}
-                    </span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            )}
-            {runs.length > 0 && (
-              <CommandGroup heading="On Hugging Face">
-                {runs.map((r) => (
-                  <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)} className="h-11">
-                    <Current on={r.id === model} />
-                    <RepoId id={r.id} />
-                    <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                      {gbText(r.gb * ON_GPU[quant]!)}
-                    </span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            )}
-            {wont.length > 0 && (
-              <CommandGroup heading="Can't load these yet">
-                {wont.map((r) => (
-                  <CommandItem key={r.id} value={r.id} disabled className="h-11">
+            <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
+              <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
+              <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
+                {model.slice(at)}
+              </span>
+              {sub && (
+                <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">{sub}</span>
+              )}
+            </span>
+            <ChevronsUpDown className="size-4.5 text-soft" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          side="top"
+          align="start"
+          sideOffset={10}
+          className="w-[min(560px,calc(100vw-24px))] rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)]"
+        >
+          <Command shouldFilter={false}>
+            <CommandInput
+              className="narrow:text-base"
+              placeholder="Search Hugging Face models"
+              value={q}
+              onValueChange={setQ}
+            />
+            <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
+              Weight sizes at {quant ? `${quant}-bit` : "16-bit"}. Models under 8B parameters.
+            </p>
+            <CommandList
+              id="model-list"
+              className="max-h-[min(380px,calc(var(--radix-popover-content-available-height)-110px))]"
+            >
+              {list.note && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{list.note}</p>}
+              {asTyped && (
+                <CommandGroup>
+                  <CommandItem value={`load:${typed}`} onSelect={() => pick(typed)} className="h-11">
                     <Current on={false} />
-                    <RepoId id={r.id} />
-                    <span className="ml-auto shrink-0 pl-4 whitespace-nowrap">{r.why}</span>
+                    Load {typed}
                   </CommandItem>
-                ))}
-              </CommandGroup>
-            )}
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
+                </CommandGroup>
+              )}
+              {list.local.length > 0 && (
+                <CommandGroup heading="Downloaded">
+                  {list.local.map((r) => (
+                    <CommandItem
+                      key={r.id}
+                      value={r.id}
+                      disabled={!!r.why}
+                      onSelect={() => pick(r.id)}
+                      className="h-11"
+                    >
+                      <Current on={r.id === model} />
+                      <RepoId id={r.id} />
+                      <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
+                        {r.why || gbText(r.gb * ON_GPU[quant]!)}
+                      </span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+              {runs.length > 0 && (
+                <CommandGroup heading="On Hugging Face">
+                  {runs.map((r) => (
+                    <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)} className="h-11">
+                      <Current on={r.id === model} />
+                      <RepoId id={r.id} />
+                      <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
+                        {gbText(r.gb * ON_GPU[quant]!)}
+                      </span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+              {wont.length > 0 && (
+                <CommandGroup heading="Can't load these yet">
+                  {wont.map((r) => (
+                    <CommandItem key={r.id} value={r.id} disabled className="h-11">
+                      <Current on={false} />
+                      <RepoId id={r.id} />
+                      <span className="ml-auto shrink-0 pl-4 whitespace-nowrap">{r.why}</span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+            </CommandList>
+          </Command>
+          <button
+            type="button"
+            onClick={() => (setOpen(false), setKept(true))}
+            className="flex h-11 w-full items-center gap-2.5 border-t px-4 text-muted-foreground hover:text-foreground"
+          >
+            <HardDrive className="size-3.5" />
+            Models in this browser
+          </button>
+        </PopoverContent>
+      </Popover>
+      <Storage open={kept} onOpenChange={setKept} onChange={() => (local = undefined)} onClear={onClear} />
+    </>
   );
 }

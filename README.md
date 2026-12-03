@@ -30,8 +30,9 @@ bun run deploy     # build, then wrangler deploy to ullm.kasvith.me
 bun run typecheck
 ```
 
-Cloudflare Workers Builds (Worker `ullm`): the default `bun run build` and `npx wrangler deploy`; the build installs
-Rust there (`WORKERS_CI` set, no `cargo`).
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) builds every push and deploys it with wrangler: main to
+ullm.kasvith.me, other branches as Previews at `https://<branch>-ullm.kasvith.workers.dev`. It needs the repository
+secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
 Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 
@@ -41,4 +42,5 @@ uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<
 
 Quantized (`/check/?quant=8` or `4`): agreement with the reference's greedy tokens, teacher-forced.
 
-Supported architectures: Llama, Mistral, Qwen2, Qwen3 (bf16/f16/f32 safetensors; stored as is, or 8-/4-bit).
+Supported architectures: Llama, Mistral, Qwen2, Qwen3, Phi-3/3.5/4-mini and Phi-1/1.5/2 (bf16/f16/f32 safetensors;
+stored as is, or 8-/4-bit).

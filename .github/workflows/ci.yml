@@ -1,0 +1,47 @@
+# Every push and pull request: the wasm build, lint and typecheck, the production build. Every push to this repo also
+# deploys it with wrangler: main to ullm.kasvith.me, other branches as Previews. Pushes to main also publish the wasm to
+# GitHub's npm registry as @kasvith/ullm-wasm@0.0.0-runtime-<runtime/'s git tree hash>: a commit that doesn't touch
+# runtime/ has the same version as the last one that did. The WebGPU checks (/check) need a GPU: run them by hand.
+name: ci
+on: [push, pull_request]
+concurrency: # a newer push to the same branch cancels the older run, so an older build never deploys last
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+        working-directory: runtime
+      - uses: Swatinem/rust-cache@v2 # ~/.cargo and runtime/target, between runs
+        with:
+          workspaces: runtime
+      - name: wasm
+        working-directory: runtime
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: publish wasm
+        if: github.ref == 'refs/heads/main' && github.repository == 'kasvith/ullm'
+        working-directory: runtime/target/wasm32-unknown-unknown/release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v=0.0.0-runtime-$(git rev-parse HEAD:runtime)
+          echo "//npm.pkg.github.com/:_authToken=$TOKEN" > ~/.npmrc
+          if npm view "@kasvith/ullm-wasm@$v" version --registry https://npm.pkg.github.com > /dev/null 2>&1; then echo "$v: already published"; exit; fi
+          echo '{"name":"@kasvith/ullm-wasm","version":"'$v'","files":["ullm.wasm"],"repository":"github:kasvith/ullm","publishConfig":{"registry":"https://npm.pkg.github.com"}}' > package.json
+          npm publish --tag latest
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run build
+      # main to ullm.kasvith.me; any other branch to a Preview, https://<branch>-ullm.<subdomain>.workers.dev
+      - name: deploy
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.repository == 'kasvith/ullm'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx wrangler ${{ github.ref == 'refs/heads/main' && 'deploy' || 'preview' }}

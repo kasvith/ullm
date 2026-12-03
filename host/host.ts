@@ -63,10 +63,11 @@ type Exports = {
 // file bytes [off, off + n) -> buffer b at dst; with k: through kernel k instead, a 64 MB piece at a time (quant.wgsl:
 // dst is then the first group, gb file bytes per group, qoff where the scales start)
 type Upload = { b: number; off: number; n: number; dst: number; k?: number; gb?: number; qoff?: number };
-type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
+type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number; rev?: string };
 type SnapHead = {
   ullm: 2;
   model: string;
+  rev?: string; // the commit the weights came from (HF's x-repo-commit); none for a model from elsewhere
   ctx: number;
   quant: number;
   kv?: "f16"; // the KV rows' type; none: f32 (before f16)
@@ -109,7 +110,17 @@ export async function boot({
 
   const S = snap && (await unpack(snap));
   if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
-  const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`);
+  let base = /^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`;
+  // a resume loads the weights it was saved with: from main while main is still that commit (so, usually, from the
+  // cache), else from that commit
+  if (S?.rev && (await cached(`${base}/config.json`)).headers.get("x-repo-commit") !== S.rev)
+    base = base.replace(/main$/, S.rev);
+  // progress: weights bytes as they arrive, so a download shows from its first MB (total: once every shard has answered)
+  let done = 0,
+    total = 0;
+  const files = await fetchModel(base, (n) => onProgress("weights", (done += n), total));
+  const rev = files.find((f) => f.name === "config.json")!.rev;
+  total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory,
@@ -237,8 +248,6 @@ export async function boot({
   } catch (e) {
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
-  const total = files.reduce((a, f) => a + (f.size ?? 0), 0);
-  let done = 0;
   // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
   await Promise.all(
     files
@@ -277,7 +286,6 @@ export async function boot({
               device.queue.submit([e.finish()]);
             }
             at += n;
-            onProgress("weights", (done += n), total);
           }
         }
         s!.cancel();
@@ -339,7 +347,6 @@ export async function boot({
 
   // One file: u64 header length, JSON header, then the parts it sizes (the KV rows in use, a buffer each) back to back.
   // Call between generate() steps. `app`: any JSON the frontend wants back on resume (e.g. its messages).
-  // ponytail: the model is named, not pinned: a repo whose weights change since makes a resume that runs, wrongly
   async function snapshot(app: unknown = null) {
     await pending;
     const parts: Blob[] = [];
@@ -347,6 +354,7 @@ export async function boot({
     const head: SnapHead = {
       ullm: 2,
       model,
+      rev,
       ctx,
       quant,
       kv: "f16",
@@ -493,14 +501,14 @@ async function cached(url: string) {
   return new Response(a, { headers: r.headers });
 }
 
-/** Models whose files are all in the browser's cache: they load without a download. */
+/** Models whose files are all in the browser's cache, at some commit: they load without a download. */
 export async function cachedModels() {
   if (!self.caches) return [];
   const c = await caches.open(CACHE),
     out: { id: string; gb: number; config: Record<string, any> }[] = [];
   for (const { url } of await c.keys()) {
-    const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/main\/config\.json$/);
-    if (!m) continue;
+    const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/[^/]+\/config\.json$/);
+    if (!m || out.some((o) => o.id === m[1])) continue;
     const base = url.slice(0, -"/config.json".length),
       index = await c.match(`${base}/model.safetensors.index.json`);
     const shards = index
@@ -517,15 +525,45 @@ export async function cachedModels() {
   return out;
 }
 
+// a cache key's model: https://huggingface.co/<id>/resolve/<commit>/<file>
+const repoOf = (url: string) => url.match(/^https:\/\/huggingface\.co\/(.+?)\/resolve\//)?.[1];
+
+/** What the browser's cache holds per model, in bytes: every file of every commit, finished downloads or not. */
+export async function cachedBytes() {
+  if (!self.caches || !(await caches.has(CACHE))) return []; // (open() would make it)
+  const c = await caches.open(CACHE),
+    bytes: Record<string, number> = {};
+  for (const k of await c.keys()) {
+    const id = repoOf(k.url),
+      r = id && (await c.match(k));
+    if (r) bytes[id!] = (bytes[id!] ?? 0) + +(r.headers.get("content-length") ?? 0);
+  }
+  return Object.entries(bytes).map(([id, n]) => ({ id, bytes: n }));
+}
+
+/** Drop a model's files from the browser's cache. No id: every model, and any other cache of ullm's but the app's own
+ * (the service worker's ullm-app-*, which lets the app open offline). A model already on a GPU keeps working. */
+export async function uncache(id?: string) {
+  if (!self.caches) return;
+  if (!id) {
+    for (const k of await caches.keys())
+      if (k.startsWith("ullm-") && !k.startsWith("ullm-app-")) await caches.delete(k);
+    return;
+  }
+  const c = await caches.open(CACHE);
+  for (const k of await c.keys()) if (repoOf(k.url) === id) await c.delete(k);
+}
+
 // model repo -> file table: { name, bytes } (bytes = a whole small file, or just a shard's safetensors header;
 // shards also carry s, the stream positioned after the header, and size)
-async function fetchModel(base: string) {
+async function fetchModel(base: string, tick: (bytes: number) => void) {
   const get = (f: string) => cached(`${base}/${f}`);
   const files: File[] = [];
   await Promise.all(
     SMALL.map(async (name) => {
       const r = await get(name);
-      if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()) });
+      const rev = r.headers.get("x-repo-commit") ?? undefined;
+      if (r.ok) files.push({ name, bytes: new Uint8Array(await r.arrayBuffer()), rev });
     }),
   );
   const named = (n: string) => files.find((f) => f.name === n);
@@ -539,7 +577,7 @@ async function fetchModel(base: string) {
     shards.map(async (name) => {
       const r = await get(name);
       if (!r.ok || !r.body) throw new Error(`${name}: ${r.status}`);
-      const s = stream(r.body);
+      const s = stream(r.body, tick);
       const n8 = (await s.take(8))!;
       const head = (await s.take(Number(new DataView(n8.buffer).getBigUint64(0, true))))!;
       const bytes = new Uint8Array(8 + head.length);
@@ -572,9 +610,9 @@ function pad4(a: Uint8Array<ArrayBuffer>) {
   return p;
 }
 
-// sequential reader over a fetch body: take(n) returns exactly n bytes (or skips them when keep = false)
+// sequential reader over a fetch body: take(n) returns exactly n bytes (or skips them when keep = false); tick: bytes read
 type Stream = ReturnType<typeof stream>;
-function stream(body: ReadableStream<Uint8Array>) {
+function stream(body: ReadableStream<Uint8Array>, tick: (bytes: number) => void) {
   const r = body.getReader();
   let cur: Uint8Array = new Uint8Array(0),
     at = 0;
@@ -586,6 +624,7 @@ function stream(body: ReadableStream<Uint8Array>) {
         if (at === cur.length) {
           const { done, value } = await r.read();
           if (done) throw new Error("weights: unexpected end of file");
+          tick(value.length);
           cur = value;
           at = 0;
         }
