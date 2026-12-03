@@ -1,13 +1,14 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal, Square } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
-import { boot, type Runtime } from "../host/host.ts";
+import { boot, NoWebGPU, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
+import { NoGpu } from "./NoGpu.tsx";
 import { go, ModelPicker } from "./ModelPicker.tsx";
 
 const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
@@ -66,6 +67,7 @@ export function App() {
   const [quant, setQuant] = useState<Quant>(() => wanted().quant);
   const [llm, setLlm] = useState<Runtime | null>(null);
   const [failed, setFailed] = useState<string | null>(null); // why the first load failed
+  const [noGpu, setNoGpu] = useState<NoWebGPU | null>(null); // no WebGPU: a screen of its own, with how to get it
   const [turns, setTurns] = useState<Turn[]>([]);
   const [reply, setReply] = useState<string[] | null>(null); // tokens of the reply being generated
   const [rate, setRate] = useState<number | null>(null); // decode tokens/s of that reply, or of the last one
@@ -114,6 +116,7 @@ export function App() {
       setLoad(null);
       setStatus({ text: (e as Error).message, bad: true });
       if (!keep) setFailed((e as Error).message);
+      if (e instanceof NoWebGPU) setNoGpu(e);
       return setBusy(!keep);
     }
     keep?.device.destroy();
@@ -275,6 +278,7 @@ export function App() {
         {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
         <Lattice
           progress={progress}
+          loading={!!load}
           bits={quant || 16}
           active={!!reply}
           className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
@@ -403,6 +407,8 @@ export function App() {
                 </Fragment>
               ),
             )
+          ) : noGpu ? (
+            <NoGpu api={noGpu.api} />
           ) : (
             <Note model={model} failed={failed} />
           )}
@@ -478,7 +484,7 @@ export function App() {
             </div>
           </div>
           {/* an error gets a line of its own, under the box */}
-          {status.bad && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
+          {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
         </form>
       </main>
     </div>

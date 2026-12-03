@@ -18,6 +18,14 @@ const enc = new TextEncoder(),
 
 /** configs + chat template: what a frontend needs to build prompts */
 export type Meta = { chat_template?: string } & Record<string, any>;
+// No WebGPU to run on. api: the browser has WebGPU but offered no GPU (acceleration off, a blocked driver); without it
+// the browser lacks WebGPU altogether. Thrown before anything downloads.
+export class NoWebGPU extends Error {
+  readonly api = !!navigator.gpu;
+  constructor() {
+    super(navigator.gpu ? "WebGPU found no GPU to use" : "This browser has no WebGPU");
+  }
+}
 export type BootOptions = {
   /** URL of ullm.wasm */
   wasm?: string;
@@ -76,7 +84,7 @@ export async function boot({
   snap,
 }: BootOptions) {
   const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) throw new Error("WebGPU not available");
+  if (!adapter) throw new NoWebGPU();
   const L = adapter.limits;
   const device = await adapter.requestDevice({
     requiredFeatures: (["subgroups"] as GPUFeatureName[]).filter((f) => adapter.features.has(f)),

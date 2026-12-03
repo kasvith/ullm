@@ -6,7 +6,7 @@ import { useEffect, useRef } from "react";
 // while a reply is written. WebGL, not the WebGPU device: it must never queue behind inference.
 const FS = `precision highp float;
 uniform vec2 uRes;
-uniform float uDpr, uTime, uProg, uCell, uGroup, uLevels, uAct, uFade;
+uniform float uDpr, uTime, uProg, uLoad, uCell, uGroup, uLevels, uAct, uFade;
 float h(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 void main(){
   vec2 size=uRes/uDpr;
@@ -30,7 +30,7 @@ void main(){
   vec2 e=smoothstep(vec2(0.),vec2(gp),f)*smoothstep(vec2(0.),vec2(gp),1.-f-gp);
   float tile=e.x*e.y;
   float shade=.8+.35*(1.-(f.x+f.y)*.5);
-  float filled=step(idx+.5,front), loading=step(uProg,.999);
+  float filled=step(idx+.5,front), loading=uLoad;
   vec3 empty=vec3(.098,.102,.116);
   vec3 col=mix(empty,empty+lit*lum*.62*shade,filled);
   vec3 amber=vec3(.949,.761,.188);
@@ -51,7 +51,8 @@ const LOOK: Record<number, [cell: number, group: number, levels: number]> = {
   4: [6, 32, 15],
 };
 
-type Props = { progress: number; bits: number; active: boolean; fade?: number; className?: string };
+// loading: weights are on their way (the amber front); with nothing loaded and nothing loading, an empty, still grid
+type Props = { progress: number; loading: boolean; bits: number; active: boolean; fade?: number; className?: string };
 
 export function Lattice(props: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -89,7 +90,7 @@ export function Lattice(props: Props) {
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
       U = Object.fromEntries(
-        ["uRes", "uDpr", "uTime", "uProg", "uCell", "uGroup", "uLevels", "uAct", "uFade"].map((n) => [
+        ["uRes", "uDpr", "uTime", "uProg", "uLoad", "uCell", "uGroup", "uLevels", "uAct", "uFade"].map((n) => [
           n,
           gl.getUniformLocation(p, n),
         ]),
@@ -121,6 +122,7 @@ export function Lattice(props: Props) {
       gl.uniform1f(U.uDpr!, d);
       gl.uniform1f(U.uTime!, clock);
       gl.uniform1f(U.uProg!, v.progress);
+      gl.uniform1f(U.uLoad!, +v.loading);
       gl.uniform1f(U.uCell!, c);
       gl.uniform1f(U.uGroup!, g);
       gl.uniform1f(U.uLevels!, l);
@@ -128,7 +130,7 @@ export function Lattice(props: Props) {
       gl.uniform1f(U.uFade!, v.fade ?? 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       // keep moving only while the GPU is busy (weights loading, a reply being written) and the sweep fades out
-      const moving = !still && (v.progress < 1 || v.active || act > 0.005);
+      const moving = !still && (v.loading || v.active || act > 0.005);
       last = moving ? t : 0;
       if (moving) raf = requestAnimationFrame(draw);
     };
