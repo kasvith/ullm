@@ -104,7 +104,6 @@ export function App() {
     setBusy(true);
     setTurns(convo);
     setReply([]);
-    setRate(null);
     const tokens: string[] = [];
     let t = 0,
       n = 0; // rate counts decode only, from the first token
@@ -158,9 +157,16 @@ export function App() {
       {/* the model, as an object: its weights on the GPU, what it is, how it's stored */}
       <aside
         aria-label="Model"
-        className="die flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:relative narrow:h-62 narrow:w-auto narrow:border-r-0 narrow:border-b"
+        className="die relative flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:h-62 narrow:w-auto narrow:border-r-0 narrow:border-b"
       >
-        <div className="flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-10 narrow:h-15 narrow:pl-5">
+        {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
+        <Lattice
+          progress={progress}
+          bits={quant || 16}
+          active={!!reply}
+          className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full"
+        />
+        <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:h-15 narrow:pl-5">
           <h1 className="text-[15px] font-semibold tracking-[-0.02em]">ullm</h1>
           <a
             href={REPO}
@@ -173,36 +179,43 @@ export function App() {
             <GitHubMark className="size-4.5" />
           </a>
         </div>
-        <div className="relative min-h-0 flex-1 narrow:absolute narrow:inset-0">
-          <Lattice progress={progress} bits={quant || 16} active={!!reply} className="absolute inset-0 size-full" />
-        </div>
-        {/* the weights meter */}
-        <div className="mx-7 h-0.5 flex-none bg-border narrow:hidden">
-          <div
-            className={cn("h-full bg-meter transition-[width,opacity] duration-200", !load && "opacity-0 duration-700")}
-            style={{ width: `${progress * 100}%` }}
-          />
-        </div>
-        <div className="flex flex-none flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:absolute narrow:inset-x-0 narrow:bottom-0 narrow:gap-2 narrow:px-3 narrow:pb-3">
-          <ModelPicker model={model} quant={quant}>
-            <Weights
-              model={model}
-              quant={quant}
-              disabled={busy && !failed}
-              className="hidden border-t p-3 narrow:flex"
+        <div className="flex-1" />
+        <div className="relative flex-none bg-background before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-28 before:bg-linear-to-b before:from-transparent before:to-background narrow:absolute narrow:inset-x-0 narrow:bottom-0 narrow:bg-transparent narrow:bg-linear-to-b narrow:from-transparent narrow:to-background narrow:to-50% narrow:pt-10 narrow:before:hidden">
+          {/* the weights meter */}
+          <div className="mx-7 h-0.5 bg-border narrow:hidden">
+            <div
+              className={cn(
+                "h-full bg-meter transition-[width,opacity] duration-200",
+                !load && "opacity-0 duration-700",
+              )}
+              style={{ width: `${progress * 100}%` }}
             />
-          </ModelPicker>
-          <div className="flex flex-col gap-2 narrow:flex-row narrow:flex-wrap narrow:items-center narrow:gap-x-4 narrow:px-1">
-            <p className="font-serif text-[17px] leading-normal text-soft narrow:font-mono narrow:text-xs">{fact}</p>
-            {rate != null && (
-              <p className={cn("flex items-center gap-2.5", reply ? "text-meter" : "text-muted-foreground")}>
-                {reply && <span aria-hidden className="size-2 rounded-[2px] bg-meter" />}
-                {rate.toFixed(0)} tokens/s{reply ? "" : " in the last reply"}
-              </p>
-            )}
           </div>
-          <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
-          <Credits className="-my-2 narrow:hidden" />
+          <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:gap-2 narrow:px-3 narrow:pb-3">
+            <ModelPicker model={model} quant={quant}>
+              <Weights
+                model={model}
+                quant={quant}
+                disabled={busy && !failed}
+                className="hidden border-t p-3 narrow:flex"
+              />
+            </ModelPicker>
+            <div className="flex flex-col gap-2 narrow:flex-row narrow:flex-wrap narrow:items-center narrow:gap-x-4 narrow:px-1">
+              <p className="font-serif text-[17px] leading-normal text-soft narrow:font-mono narrow:text-xs">{fact}</p>
+              {/* always there, so nothing moves when a reply starts */}
+              <p className={cn("flex h-[18px] items-center gap-2.5", reply ? "text-meter" : "text-muted-foreground")}>
+                {(reply || rate != null) && (
+                  <span
+                    aria-hidden
+                    className={cn("size-2 rounded-[2px]", reply ? "bg-meter" : "bg-muted-foreground/40")}
+                  />
+                )}
+                {rate != null && `${rate.toFixed(0)} tokens/s${reply ? "" : " in the last reply"}`}
+              </p>
+            </div>
+            <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
+            <Credits className="-my-2 narrow:hidden" />
+          </div>
         </div>
       </aside>
 
@@ -238,7 +251,11 @@ export function App() {
           />
         </div>
 
-        <div ref={log} aria-live="polite" className="min-h-0 flex-1 overflow-y-auto">
+        <div
+          ref={log}
+          aria-live="polite"
+          className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable_both-edges]"
+        >
           <div className="mx-auto max-w-[680px] px-8 pt-6 pb-10 narrow:px-5">
             {shown.length ? (
               shown.map((m, i) =>
@@ -311,7 +328,12 @@ export function App() {
                   className="h-8 w-16 rounded-[7px] border bg-background px-2 text-foreground"
                 />
               </label>
-              <output className={cn("ml-auto text-right narrow:hidden", status.bad && "text-destructive")}>
+              <output
+                className={cn(
+                  "ml-auto min-w-[11ch] text-right tabular-nums narrow:hidden",
+                  status.bad && "text-destructive",
+                )}
+              >
                 {status.text}
               </output>
               <Button

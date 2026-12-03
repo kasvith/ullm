@@ -22,8 +22,7 @@ void main(){
   lum=floor(lum*uLevels+.5)/uLevels;
   float sweep=fract(uTime*.45), d=c.y/rows-sweep;
   float read=uAct*exp(-d*d*260.);
-  float tw=uAct*step(.965,h(c+floor(uTime*9.)));
-  lum=clamp(lum*(1.+read*1.6+tw*1.3),0.,1.);
+  lum=clamp(lum*(1.+read*1.6),0.,1.);
   float ph=dot(px,vec2(.0011,.0017))+.12*sin(px.x*.004+uTime*.07)+uTime*.012;
   vec3 film=.5+.5*cos(6.2832*(ph+vec3(0.,.33,.67)));
   vec3 lit=mix(vec3(.86,.87,.89),film,.38);
@@ -97,31 +96,41 @@ export function Lattice(props: Props) {
       );
     };
 
-    const still = matchMedia("(prefers-reduced-motion: reduce)").matches,
-      t0 = performance.now();
-    let raf = 0;
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // the clock runs only while the lattice moves, so it picks up where it stopped (no jump when a reply starts);
+    // act eases the read sweep in and out
+    let raf = 0,
+      clock = 20,
+      last = 0,
+      act = 0;
     const draw = () => {
       raf = 0;
       if (gl.isContextLost()) return;
+      const t = performance.now(),
+        dt = last ? Math.min((t - last) / 1e3, 0.1) : 0;
       const v = now.current,
         d = Math.min(devicePixelRatio || 1, 2),
         w = Math.max(1, Math.round(cv.clientWidth * d)),
         h = Math.max(1, Math.round(cv.clientHeight * d));
       if (cv.width !== w || cv.height !== h) [cv.width, cv.height] = [w, h];
       const [c, g, l] = LOOK[v.bits] ?? LOOK[16]!;
+      act = still ? +v.active : act + (+v.active - act) * Math.min(1, dt * 4);
+      if (!still) clock += dt;
       gl.viewport(0, 0, w, h);
       gl.uniform2f(U.uRes!, w, h);
       gl.uniform1f(U.uDpr!, d);
-      gl.uniform1f(U.uTime!, still ? 20 : (performance.now() - t0) / 1e3);
+      gl.uniform1f(U.uTime!, clock);
       gl.uniform1f(U.uProg!, v.progress);
       gl.uniform1f(U.uCell!, c);
       gl.uniform1f(U.uGroup!, g);
       gl.uniform1f(U.uLevels!, l);
-      gl.uniform1f(U.uAct!, v.active ? 1 : 0);
-      gl.uniform1f(U.uFade!, v.fade ?? 110);
+      gl.uniform1f(U.uAct!, act);
+      gl.uniform1f(U.uFade!, v.fade ?? 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      // keep moving only while the GPU is busy: weights loading, or a reply being written
-      if (!still && (v.progress < 1 || v.active)) raf = requestAnimationFrame(draw);
+      // keep moving only while the GPU is busy (weights loading, a reply being written) and the sweep fades out
+      const moving = !still && (v.progress < 1 || v.active || act > 0.005);
+      last = moving ? t : 0;
+      if (moving) raf = requestAnimationFrame(draw);
     };
     const lost = (e: Event) => (e.preventDefault(), cancelAnimationFrame(raf), (raf = 0)); // preventDefault: ask for it back
     const restored = () => (setup(), kick.current());
