@@ -1,9 +1,10 @@
 // bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (dawn.ts), with the models
-// already in models/hf. Per model and precision: load time; prefill tok/s of the ref's long prompt (~350 tokens) and of
-// ~1500 tokens; decode tok/s after the ref's chat prompt and ~1500 tokens deep (64 tokens each). Best of 3: the GPU is
-// shared, and others only ever slow a run down. Prints a table, each number with its change against the last run of
-// the same model and precision, kept in bench.json (gitignored; --base <a saved one>: against that instead).
-// --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk.
+// already in models/hf. Per model and precision: load time; prefill tok/s of the ref's long prompt (~350 tokens), of
+// ~1500 tokens and of 4096 where the context takes it (attention's share grows with length); decode tok/s after the
+// ref's chat prompt and ~1500 tokens deep (64 tokens each). Best of 3: the GPU is shared, and others only ever slow a
+// run down. Prints a table, each number with its change against the last run of the same model and precision, kept in
+// bench.json (gitignored; --base <a saved one>: against that instead).
+// --profile: per-kernel GPU ms (host.ts's profile()) of decode and of prefill's last chunk (at 1500 and 4096).
 //   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
@@ -18,7 +19,8 @@ const RUNS: [string, 0 | 4 | 8][] = [
   ["HuggingFaceTB/SmolLM2-135M-Instruct", 0],
   ["microsoft/phi-1_5", 4],
 ];
-const DEEP = 1500;
+const DEEP = 1500,
+  LONG = 4096;
 
 const args = process.argv.slice(2),
   profile = args.includes("--profile"),
@@ -42,7 +44,8 @@ for (const [model, quant] of runs) {
   console.error(key);
   const ref = await Bun.file(`${root}/check/refs/${model.replace("/", "__")}.json`).json();
   const long: number[] = ref.long.prompt_ids,
-    deep = Array.from({ length: DEEP }, (_, i) => long[i % long.length]!);
+    rep = (n: number) => Array.from({ length: n }, (_, i) => long[i % long.length]!),
+    deep = rep(DEEP);
   let t = now();
   const llm = await boot({ ...local(model), quant });
   const load = (now() - t) / 1e3;
@@ -60,17 +63,21 @@ for (const [model, quant] of runs) {
     if (ids.length < 16) console.error(`  decode: only ${ids.length} tokens before eos`);
     return (ids.length - 1) / ((now() - t) / 1e3);
   };
-  const reps: number[][] = [];
+  const reps: number[][] = [],
+    far = llm.ctx > LONG ? rep(LONG) : null;
   for (let i = 0; i < 3; i++) {
     await prefill(ref.prompt_ids);
     const short = await decode();
-    reps.push([await prefill(long), await prefill(deep), short, await decode()]);
+    const a = await prefill(long),
+      c = far ? await prefill(far) : 0;
+    reps.push([a, await prefill(deep), c, short, await decode()]);
   }
-  const [pre, preDeep, dec, decDeep] = reps[0]!.map((_, j) => Math.max(...reps.map((r) => r[j]!)));
+  const [pre, preDeep, preLong, dec, decDeep] = reps[0]!.map((_, j) => Math.max(...reps.map((r) => r[j]!)));
   const r: Record<string, any> = {
     "load s": load,
     "prefill ~350": pre,
     [`prefill ${DEEP}`]: preDeep,
+    ...(far && { [`prefill ${LONG}`]: preLong }),
     "decode short": dec,
     [`decode ${DEEP}`]: decDeep,
   };
@@ -90,6 +97,10 @@ for (const [model, quant] of runs) {
     p[`decode ${DEEP}`] = await llm.profile();
     await prefill(deep);
     p[`prefill ${DEEP}, last chunk`] = await llm.profile();
+    if (far) {
+      await prefill(far);
+      p[`prefill ${LONG}, last chunk`] = await llm.profile();
+    }
     r.profile = p;
     for (const [k, v] of Object.entries(p))
       console.log(
