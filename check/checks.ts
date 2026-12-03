@@ -26,6 +26,7 @@ const AGREE = { 8: 0.9, 4: 0.5 };
 const DEEP = 1500; // decode speed is also measured this deep into a context
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
+const undated = (s: string) => s.replace(/Today Date: \d\d \w{3} \d{4}/, "Today Date: -"); // Llama 3's: strftime_now
 
 export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
   const res: Result = { model: id, pass: false },
@@ -41,7 +42,6 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
       .map(([s, ids]) => ({ s, got: llm!.tokenize(s), want: ids }));
     res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
     const rendered = chatTemplate(llm.meta)?.(ref.messages) ?? ref.messages.map((m) => m.content).join(""); // base model: plain text
-    const undated = (s: string) => s.replace(/Today Date: \d\d \w{3} \d{4}/, "Today Date: -"); // Llama 3's: strftime_now
     res.template_ok = undated(rendered) === undated(ref.prompt);
     if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
     if (ref.text != null) {
