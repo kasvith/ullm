@@ -1,0 +1,105 @@
+// /check?model=<org>/<repo>: tokenizer + greedy generation vs check/refs/<org>__<repo>.json (from check/ref.py)
+// /check: every ref, one model per iframe (each gets a fresh GPU device)
+// Also: snapshot mid-generation, resume in a worker, and the tokens must equal one uninterrupted run.
+import { chatTemplate, type Message } from "../host/chat.ts";
+import { boot, type Runtime } from "../host/host.ts";
+import type { Request } from "../host/worker.ts";
+
+type Ref = { messages: Message[]; prompt: string; prompt_ids: number[]; toks: [string, number[]][]; gen_ids: number[]; text: string | null };
+type Result = Record<string, any> & { model: string; pass: boolean };
+
+const model = new URLSearchParams(location.search).get("model");
+const out = document.getElementById("out")!;
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
+
+if (model) {
+  const res = await check(model);
+  out.className = res.pass ? "ok" : "bad";
+  out.textContent = JSON.stringify(res, null, 1);
+} else {
+  const rows: string[] = [];
+  let pass = true;
+  for (const f of (await (await fetch("/check/refs.json")).json()) as string[]) {
+    const m = f.slice(0, -5).replace("__", "/");
+    out.textContent = rows.concat(`${m} …`).join("\n");
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    frame.hidden = true;
+    frame.src = `/check/?model=${m}`;
+    const r = await new Promise<Result>((done) => {
+      const t = setInterval(() => {
+        const o = frame.contentDocument?.getElementById("out");
+        if (o && o.textContent !== "running…") clearInterval(t), done(JSON.parse(o.textContent!));
+      }, 250);
+    });
+    frame.remove();
+    pass &&= r.pass;
+    rows.push(`${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`);
+  }
+  out.className = pass ? "ok" : "bad";
+  out.textContent = rows.join("\n");
+}
+
+async function check(model: string): Promise<Result> {
+  const res: Result = { model, pass: false };
+  try {
+    const ref: Ref = await (await fetch(`/check/refs/${model.replace("/", "__")}.json`)).json();
+    let t = performance.now();
+    const llm = await boot({ model, hf: "/hf" });
+    res.load_s = sec(t);
+    res.tok_fail = ref.toks.filter(([s, ids]) => !same(llm.tokenize(s), ids)).map(([s, ids]) => ({ s, got: llm.tokenize(s), want: ids }));
+    res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
+    const rendered = chatTemplate(llm.meta)?.(ref.messages);
+    res.template_ok = rendered === ref.prompt;
+    if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
+    if (ref.text != null) {
+      const ids: number[] = [];
+      let text = "", n = 0, first = 0;
+      t = performance.now();
+      for await (const s of llm.generate(ref.prompt, { temp: 0, max: ref.gen_ids.length, ids })) (text += s), n++ || (first = performance.now());
+      const end = performance.now();
+      let k = 0;
+      while (k < ids.length && ids[k] === ref.gen_ids[k]) k++;
+      res.gen_match = `${k}/${ref.gen_ids.length}`; // eos is never emitted by generate(), so it can be one short
+      res.gen_ok = k === ref.gen_ids.length || (k === ids.length && k === ref.gen_ids.length - 1);
+      res.text = text;
+      if (!res.gen_ok) res.want = ref.text;
+      res.prefill_ms = Math.round(first - t);
+      res.decode_tok_s = +((n - 1) / ((end - first) / 1e3)).toFixed(1);
+    }
+    Object.assign(res, await snapshotRoundTrip(llm, ref.prompt));
+    res.pass = !res.tok_fail.length && res.prompt_ok && res.template_ok && res.gen_ok !== false && res.snap_ok;
+  } catch (e) {
+    res.error = String((e as Error).stack ?? e);
+  }
+  return res;
+}
+
+// sampled (so the rng state must carry over too): 8 tokens here, snapshot, the rest in a fresh worker
+async function snapshotRoundTrip(llm: Runtime, prompt: string) {
+  const run = async (max: number) => {
+    const ids: number[] = [];
+    for await (const _ of llm.generate(prompt, { temp: 0.8, max, ids }));
+    return ids;
+  };
+  llm.reset(), llm.seed(7);
+  const whole = await run(24);
+  llm.reset(), llm.seed(7);
+  const head = await run(8);
+  let t = performance.now();
+  const snap = await llm.snapshot();
+  const r: Record<string, unknown> = { snap_s: sec(t), snap_mb: Math.round(snap.size / 1e6) };
+  const w = new Worker(new URL("../host/worker.ts", import.meta.url), { type: "module" });
+  const call = (...msg: Request) => new Promise<any>((ok, bad) => {
+    w.onmessage = ({ data: [k, v] }) => (k === "error" ? bad(new Error(v)) : k !== "text" && ok(v));
+    w.postMessage(msg);
+  });
+  t = performance.now();
+  await call("boot", { snap });
+  r.resume_s = sec(t);
+  const tail: number[] = await call("generate", null, { temp: 0.8, max: 16 });
+  w.terminate();
+  r.snap_ok = same(head.length < 8 ? head : head.concat(tail), whole); // eos inside the first 8: nothing to resume
+  if (!r.snap_ok) r.snap = { whole, head, tail };
+  return r;
+}

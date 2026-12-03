@@ -1,0 +1,82 @@
+// unllm's dev endpoints, served next to Vite's own:
+//  /unllm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
+//  /hf/<org>/<repo>/resolve/main/<file>   HF mirror: served from models/hf/, fetched + saved on first use
+//  /check/refs.json   the reference files the check page compares against
+//  /check             -> /check/ (the check page)
+// `vite build` emits unllm.wasm next to the pages.
+import { spawnSync } from "node:child_process";
+import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
+import { dirname } from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeStream } from "node:stream/web"; // fetch bodies are these; the DOM typings just spell them differently
+import { pipeline } from "node:stream/promises";
+import type { Plugin } from "vite";
+
+const root = import.meta.dirname;
+const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/unllm.wasm`;
+
+// null when the build succeeded, else cargo's errors
+function cargo() {
+  const b = spawnSync("cargo", ["build", "--release", "--target", "wasm32-unknown-unknown"], { cwd: `${root}/runtime`, encoding: "utf8" });
+  return b.status === 0 ? null : b.stderr || String(b.error);
+}
+
+function send(res: ServerResponse, status: number, body: string, type = "text/plain") {
+  res.writeHead(status, { "content-type": type }).end(body);
+}
+
+async function file(res: ServerResponse, path: string, type?: string) {
+  res.writeHead(200, { "content-length": statSync(path).size, ...(type && { "content-type": type }) });
+  await pipeline(createReadStream(path), res);
+}
+
+async function hf(path: string, res: ServerResponse) {
+  const m = path.match(/^\/hf\/([\w.-]+\/[\w.-]+)\/resolve\/main\/([\w.-]+(?:\/[\w.-]+)*)$/);
+  if (!m || path.includes("..")) return send(res, 400, "bad path");
+  const [, repo, name] = m;
+  const local = `${root}/models/hf/${repo}/${name}`;
+  if (existsSync(local)) return file(res, local);
+  if (existsSync(`${local}.404`)) return send(res, 404, "not found"); // optional files most repos lack
+  const up = await fetch(`https://huggingface.co/${repo}/resolve/main/${name}`);
+  await mkdir(dirname(local), { recursive: true });
+  if (up.status === 404) return await writeFile(`${local}.404`, ""), send(res, 404, "not found");
+  if (!up.ok || !up.body) return send(res, up.status, await up.text());
+  // ponytail: two concurrent first-time requests for one file both write .part; single-user dev server
+  const [save, client] = up.body.tee();
+  pipeline(Readable.fromWeb(save as unknown as NodeStream), createWriteStream(`${local}.part`))
+    .then(() => rename(`${local}.part`, local))
+    .catch((e) => console.error(`hf: ${repo}/${name}: ${e}`));
+  const n = up.headers.get("content-length");
+  res.writeHead(200, n ? { "content-length": n } : {});
+  await pipeline(Readable.fromWeb(client as unknown as NodeStream), res).catch(() => {}); // the page stops reading once it has the tensors it needs
+}
+
+export function unllm(): Plugin {
+  return {
+    name: "unllm",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url!, "http://localhost"), path = url.pathname;
+        try {
+          if (path === "/check") return res.writeHead(302, { location: `/check/${url.search}` }).end();
+          if (path === "/check/refs.json") return send(res, 200, JSON.stringify((await readdir(`${root}/check/refs`)).filter((f) => f.endsWith(".json"))), "application/json");
+          if (path.startsWith("/hf/")) return await hf(path, res);
+          if (path === "/unllm.wasm") {
+            const err = cargo();
+            return err ? (console.error(err), send(res, 500, err)) : await file(res, wasm, "application/wasm");
+          }
+        } catch (e) {
+          return res.headersSent ? res.destroy() : send(res, 500, String(e));
+        }
+        next();
+      });
+    },
+    async generateBundle() {
+      const err = cargo();
+      if (err) this.error(err);
+      this.emitFile({ type: "asset", fileName: "unllm.wasm", source: await readFile(wasm) });
+    },
+  };
+}
