@@ -13,7 +13,11 @@ bun run dev      # http://127.0.0.1:8080 (fixed port); /check runs every referen
 bun run check    # oxfmt --check, oxlint, tsc: must be clean before every commit
 bun run fmt      # fix formatting
 bun run build    # dist/: the Cloudflare Worker's static assets, ullm.wasm and sw.js
+bun run bench    # speed per model and precision on this Mac's GPU, no browser (Dawn under Bun); not in CI
 ```
+
+`bun run bench [model] [quant] [--profile] [--base old.json]` (check/bench.ts): prefill and decode tok/s, per-kernel ms
+with `--profile`; it writes bench.json (gitignored), so save one as a baseline to compare against.
 
 There is no test runner. Correctness is the `/check` page, which needs a browser with WebGPU and a real GPU (CI can't
 run it):

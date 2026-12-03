@@ -147,7 +147,7 @@ struct Rt {
     best: u32,
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
     act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
-    kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f32
+    kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f16
     kvd: usize,
     hist: Vec<u32>, // tokens of the context; KV is computed for hist[..pos]
     pos: usize,
@@ -242,11 +242,13 @@ impl Rt {
     #[allow(clippy::too_many_arguments)]
     fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
         let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
-        // lanes per row: enough for the row's chunks (up to 64); rows per thread: 4, fewer if that leaves few workgroups
-        // Lanes per row, rows per thread: measured on Llama-3.2-1B, M1 Pro (q4/q8/bf16 alike): 16 lanes, 2 rows beat
-        // 64 or 32 lanes and 1 or 4 rows (4: slower by half, the row arrays spill). 1 row if 2 leave few workgroups.
-        let lpr = (cols / w.quad.per).next_power_of_two().clamp(8, 16);
-        let rpt = if rows.div_ceil(2 * 256 / lpr) < 128 { 1 } else { 2 };
+        // Lanes per row, rows per thread: measured on Qwen2.5-0.5B and Llama-3.2-1B, M1 Pro, q4/q8/bf16: 8 lanes, and 2
+        // rows where the matrix is taller than wide (gate/up, qkv, lm_head: x loads shared by 2 rows), else 1 (down,
+        // o: workgroups enough). GPU ms per token, vs 16 lanes and 2 rows unless few workgroups: Qwen2.5 q4 5.02 ->
+        // 4.41, q8 5.52 -> 5.16, bf16 7.44 -> 6.92; Llama q4 8.22 -> 7.68, q8 9.50 -> 9.45. 32 lanes: slower;
+        // 4 rows: gate/up 7x slower (the row arrays spill).
+        let lpr = 8;
+        let rpt = if rows > cols { 2 } else { 1 };
         let lanesum = if self.sg >= lpr {
             format!("enable subgroups;\nconst SEG = {lpr}u;\nfn lanesum(v: vec3f) -> vec3f {{ var a = v; for (var k = SEG / 2u; k > 0u; k >>= 1u) {{ a += subgroupShuffleXor(a, k); }} return a; }}")
         } else {
@@ -332,8 +334,10 @@ fn rope_table(cfg: &J, rd: u32, ctx: u32) -> Vec<f32> {
     cs
 }
 
+/// ctx: context length in tokens; 0: as long as a KV cache within `budget` bytes allows (at least 2048), up to what
+/// the model takes. Returns the ctx it got.
 #[unsafe(no_mangle)]
-pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
+pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     std::panic::set_hook(Box::new(|i| log(&format!("panic: {i}"))));
 
     let cfg = read_json("config.json").expect("config.json missing");
@@ -360,6 +364,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
     let rd = if pf.is_null() { hd } else { (hd as f64 * pf.num()).round() as u32 }; // rotary dims: the first rd of a head
     let (half, kvd) = (rd / 2, nkv * hd);
     let eps = cfg.get(if ln { "layer_norm_eps" } else { "rms_norm_eps" }).num() as f32;
+    let ctx = if ctx > 0 { ctx } else { ((budget / (layers * 2 * kvd * 2) as f64) as u32).max(2048) }; // f16 K and V rows
     let mut ctx = match cfg.get("max_position_embeddings") {
         J::Num(m) => ctx.min(*m as u32),
         _ => ctx,
@@ -517,11 +522,18 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
 
     let dims = format!("const D = {d}u; const D2 = {}u; const EPS = {eps:?};", d / 2);
     assert!(hd <= 256 && hd % 4 == 0, "head_dim {hd}: attn wants a multiple of 4, at most 256");
+    // the KV cache's vec4s: KV as stored, kv4 / kvw to and from vec4f
+    // f16 (half the memory and bandwidth of f32), packed in u32s: WGSL core, so no shader-f16 needed
+    let kv_wgsl = "alias KV = vec2u;\nfn kv4(w: KV) -> vec4f { return vec4f(unpack2x16float(w.x), unpack2x16float(w.y)); }\nfn kvw(v: vec4f) -> KV { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }";
     let attn_head = format!(
-        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkv_rows}u; const GRP = {}u; const SCALE = {:?};",
+        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkv_rows}u; const GRP = {}u; const SCALE = {:?};\n{kv_wgsl}",
         nh / nkv,
         1.0 / (hd as f32).sqrt()
     );
+    // decode attention: each head's positions in up to `splits` workgroups (attn.wgsl), then attnmerge
+    let splits = (256 / nh).clamp(2, 32);
+    let part = buf(nh * splits * (hd / 4 + 1) * 16);
+    let k_merge = r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; const S = {splits}u;"));
     // RMSNorm, or LayerNorm with bias nb, of x's one row (decode) or each row of a chunk (pre)
     let norm = |r: &mut Rt, nw: W, nb: Option<W>, src: u32, dst: u32, pre: bool| {
         let lnh = match nb {
@@ -544,7 +556,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
         let lm = |s: &str| mat(&name(&format!("{s}.weight")), bits);
         let lb = |s: &str| get(&name(&format!("{s}.bias")));
-        let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
+        let (kc, vc) = (buf(ctx * kvd * 2), buf(ctx * kvd * 2));
         r.kv.extend([kc, vc]);
         let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
         let (qkv_w, qkv_b) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0));
@@ -581,8 +593,10 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
             x
         };
         r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true;\n{}", qkn(6)));
-        r.op(k_attn, &[vec![p, rope_tab, qkv, kc, vc, att], qk_bufs.clone()].concat(), nh, 1);
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true; const S = {splits}u;\n{}", qkn(6)));
+        let bg = r.bind(k_attn, &[vec![p, rope_tab, qkv, kc, vc, part], qk_bufs.clone()].concat());
+        r.prog.push([bg, nh, 1, splits]);
+        r.op(k_merge, &[part, att], nh, 1);
         if !ln {
             r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
         }
@@ -602,7 +616,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
         r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false;\n{no_qkn}")); // qkprep did the norms
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false; const S = 1u;\n{no_qkn}")); // qkprep did the norms
         r.op_pre(k_attn, &[p, rope_tab, qkvs, kc, vc, atts], nh, c);
         if !ln {
             r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
@@ -635,6 +649,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         r.pre.len()
     ));
     unsafe { RT = Some(r) };
+    ctx
 }
 
 /// Scratch buffer the host writes text into.
@@ -691,7 +706,7 @@ fn context(ids: Vec<u32>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn state() -> i32 {
     let r = rt();
-    let n = (r.pos * r.kvd * 4) as u32;
+    let n = (r.pos * r.kvd * 2) as u32;
     r.out = r.kv.iter().flat_map(|&b| [b, n]).flat_map(u32::to_le_bytes).collect();
     r.kv.len() as i32
 }

@@ -25,6 +25,7 @@ const q = new URLSearchParams(location.search),
 // What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
 // which 4 bits are too few for; Phi-1.5 0.94). A broken one gets near 0.
 const AGREE = { 8: 0.9, 4: 0.5 };
+const DEEP = 1500; // decode speed is also measured this deep into a context
 const out = document.getElementById("out")!;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
@@ -54,7 +55,7 @@ if (model) {
     frame.remove();
     pass &&= r.pass;
     rows.push(
-      `${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`,
+      `${r.pass ? "PASS" : "FAIL"} ${m}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`,
     );
   }
   out.className = pass ? "ok" : "bad";
@@ -120,6 +121,7 @@ async function check(id: string): Promise<Result> {
         same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) &&
         (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
     }
+    if (ref.long) Object.assign(res, await deep(llm, ref.long.prompt_ids));
     Object.assign(res, await snapshotRoundTrip(llm, ref.prompt));
     res.pass =
       !res.tok_fail.length &&
@@ -133,6 +135,23 @@ async function check(id: string): Promise<Result> {
     res.error = String((e as Error).stack ?? e);
   }
   return res;
+}
+
+// speed deep into a context: DEEP tokens of the long prompt over and over, then up to 64 greedy ones
+async function deep(llm: Runtime, ids: number[]) {
+  llm.reset();
+  const ctx = Array.from({ length: DEEP }, (_, i) => ids[i % ids.length]!);
+  let n = 0,
+    first = 0;
+  const t = performance.now();
+  for await (const _ of llm.generate(ctx, { max: 64 })) if (!n++) first = performance.now();
+  const end = performance.now();
+  llm.reset();
+  return {
+    deep_prefill_ms: Math.round(first - t),
+    deep_tok_s: +((n - 1) / ((end - first) / 1e3)).toFixed(1),
+    deep_n: n,
+  };
 }
 
 // sampled (so the rng state must carry over too): 8 tokens here, snapshot, the rest in a fresh worker
