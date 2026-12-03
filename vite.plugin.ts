@@ -1,6 +1,7 @@
 // unllm's dev endpoints, served next to Vite's own:
 //  /unllm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
 //  /hf/<org>/<repo>/resolve/main/<file>   HF mirror: served from models/hf/, fetched + saved on first use
+//  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
 //  /check/refs.json   the reference files the check page compares against
 //  /check             -> /check/ (the check page)
 // `vite build` emits unllm.wasm next to the pages.
@@ -53,6 +54,20 @@ async function hf(path: string, res: ServerResponse) {
   await pipeline(Readable.fromWeb(client as unknown as NodeStream), res).catch(() => {}); // the page stops reading once it has the tensors it needs
 }
 
+async function downloaded() {
+  const hf = `${root}/models/hf`, repos = [];
+  for (const org of await readdir(hf).catch(() => []))
+    for (const name of await readdir(`${hf}/${org}`).catch(() => [])) {
+      const dir = `${hf}/${org}/${name}`, json = (f: string) => readFile(`${dir}/${f}`, "utf8").then(JSON.parse, () => null);
+      const [config, index] = await Promise.all([json("config.json"), json("model.safetensors.index.json")]);
+      const shards: string[] = index ? [...new Set(Object.values(index.weight_map as Record<string, string>))] : ["model.safetensors"];
+      if (!config || !shards.every((s) => existsSync(`${dir}/${s}`))) continue; // not a model, or still downloading
+      const gb = shards.reduce((a, s) => a + statSync(`${dir}/${s}`).size, 0) / 1e9;
+      repos.push({ id: `${org}/${name}`, gb, config: { model_type: config.model_type, architectures: config.architectures } });
+    }
+  return repos;
+}
+
 export function unllm(): Plugin {
   return {
     name: "unllm",
@@ -62,6 +77,7 @@ export function unllm(): Plugin {
         try {
           if (path === "/check") return res.writeHead(302, { location: `/check/${url.search}` }).end();
           if (path === "/check/refs.json") return send(res, 200, JSON.stringify((await readdir(`${root}/check/refs`)).filter((f) => f.endsWith(".json"))), "application/json");
+          if (path === "/hf/downloaded.json") return send(res, 200, JSON.stringify(await downloaded()), "application/json");
           if (path.startsWith("/hf/")) return await hf(path, res);
           if (path === "/unllm.wasm") {
             const err = cargo();

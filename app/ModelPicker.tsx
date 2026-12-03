@@ -11,8 +11,24 @@ const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const MAX_GB = 8; // ponytail: what a browser tab can hold today; raise when quantized loading lands
 
 type Row = { id: string; gb: number; why: string };
-type HfModel = { id: string; gated?: unknown; config?: { model_type?: string; architectures?: string[] }; safetensors?: { parameters?: Record<string, number> } };
+type Config = { model_type?: string; architectures?: string[] };
+type HfModel = { id: string; gated?: unknown; config?: Config; safetensors?: { parameters?: Record<string, number> } };
 const found = new Map<string, Promise<Row[] | string>>(); // query -> rows, or an error message
+
+// why a repo can't load here, or ""
+const reason = (c: Config, gb: number, gated?: unknown, packed?: string) =>
+  gated ? "needs a Hugging Face login"
+  : !c.model_type ? "no config.json"
+  : !TYPES.includes(c.model_type) ? `${c.model_type} not supported yet`
+  : !c.architectures?.some((a) => a.endsWith("ForCausalLM")) ? "not a text generator"
+  : packed ? `quantized (${packed})`
+  : gb > MAX_GB ? "too big for a browser tab" : "";
+
+// Models whose weights the dev server's HF mirror already has: they load without a download. None in a static build.
+const downloaded: Promise<Row[]> = fetch("/hf/downloaded.json")
+  .then((r) => r.json() as Promise<{ id: string; gb: number; config: Config }[]>)
+  .then((ms) => ms.map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config, m.gb) })).sort((a, b) => +!!a.why - +!!b.why || a.id.localeCompare(b.id)))
+  .catch(() => []);
 
 async function catalog(q: string): Promise<Row[] | string> {
   const api = `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=text-generation&filter=safetensors&num_parameters=min:0,max:4B&sort=downloads&limit=100` +
@@ -21,15 +37,9 @@ async function catalog(q: string): Promise<Row[] | string> {
     const r = await fetch(api);
     if (!r.ok) throw r.status;
     const rows = ((await r.json()) as HfModel[]).map((m) => {
-      const c = m.config ?? {}, p = Object.entries(m.safetensors?.parameters ?? {});
-      const gb = p.reduce((a, [t, k]) => a + k * (BYTES[t] ?? 1), 0) / 1e9, packed = p.find(([t]) => !BYTES[t])?.[0];
-      const why = m.gated ? "needs a Hugging Face login"
-        : !c.model_type ? "no config.json"
-        : !TYPES.includes(c.model_type) ? `${c.model_type} not supported yet`
-        : !c.architectures?.some((a) => a.endsWith("ForCausalLM")) ? "not a text generator"
-        : packed ? `quantized (${packed})`
-        : gb > MAX_GB ? "too big for a browser tab" : "";
-      return { id: m.id, gb, why };
+      const p = Object.entries(m.safetensors?.parameters ?? {});
+      const gb = p.reduce((a, [t, k]) => a + k * (BYTES[t] ?? 1), 0) / 1e9;
+      return { id: m.id, gb, why: reason(m.config ?? {}, gb, m.gated, p.find(([t]) => !BYTES[t])?.[0]) };
     }).filter((r) => r.gb >= 0.05); // < 50 MB: random-weight test fixtures
     return rows.filter((r) => !r.why).concat(q ? rows.filter((r) => r.why) : []);
   } catch {
@@ -52,24 +62,27 @@ function RepoId({ id }: { id: string }) {
 export function ModelPicker({ model }: { model: string }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
-  const [list, setList] = useState<{ rows: Row[]; note: string }>({ rows: [], note: "" });
+  const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
 
   useEffect(() => {
     if (!open) return;
     const query = q.trim();
     let stale = false;
     const t = setTimeout(async () => {
-      if (!found.has(query)) found.set(query, catalog(query)), setList({ rows: [], note: "Searching Hugging Face…" });
+      const local = (await downloaded).filter((m) => m.id.toLowerCase().includes(query.toLowerCase()));
+      if (stale) return;
+      if (!found.has(query)) found.set(query, catalog(query)), setList({ local, rows: [], note: "Searching Hugging Face…" });
       const r = await found.get(query)!;
       if (stale) return;
-      if (typeof r === "string") found.delete(query), setList({ rows: [], note: r });
-      else setList({ rows: r, note: r.length ? "" : `No text model under 4B parameters with safetensors weights matches "${query}".` });
+      const mine = new Set(local.map((m) => m.id));
+      if (typeof r === "string") found.delete(query), setList({ local, rows: [], note: r });
+      else setList({ local, rows: r.filter((m) => !mine.has(m.id)), note: r.length || local.length ? "" : `No text model under 4B parameters with safetensors weights matches "${query}".` });
     }, query ? 200 : 0);
     return () => ((stale = true), clearTimeout(t));
   }, [q, open]);
 
   const runs = list.rows.filter((r) => !r.why), wont = list.rows.filter((r) => r.why);
-  const typed = q.trim(), asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !list.rows.some((r) => r.id === typed); // a repo id search can't find
+  const typed = q.trim(), asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -89,8 +102,18 @@ export function ModelPicker({ model }: { model: string }) {
                 <CommandItem value={`load:${typed}`} onSelect={() => pick(typed)}>Load {typed}</CommandItem>
               </CommandGroup>
             )}
+            {list.local.length > 0 && (
+              <CommandGroup heading="Downloaded">
+                {list.local.map((r) => (
+                  <CommandItem key={r.id} value={r.id} disabled={!!r.why} onSelect={() => pick(r.id)}>
+                    <RepoId id={r.id} />
+                    <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">{r.why || `${r.gb.toFixed(1)} GB`}</span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
             {runs.length > 0 && (
-              <CommandGroup>
+              <CommandGroup heading={list.local.length ? "Hugging Face" : undefined}>
                 {runs.map((r) => (
                   <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)}>
                     <RepoId id={r.id} />
