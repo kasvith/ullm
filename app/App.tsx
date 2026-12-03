@@ -110,7 +110,9 @@ export function App() {
         hf: import.meta.env.DEV ? "/hf" : undefined, // dev: the dev server's mirror of huggingface.co
         quant: want.quant,
         snap,
-        onProgress: (_, got, total) => setLoad({ got, total, resuming: !!snap }),
+        // a render per MB, not per network read
+        onProgress: (_, got, total) =>
+          setLoad((l) => (l?.total === total && mb(l.got) === mb(got) ? l : { got, total, resuming: !!snap })),
       });
     } catch (e) {
       setLoad(null);
@@ -358,135 +360,164 @@ export function App() {
         </div>
       </aside>
 
-      {/* one scroller for the whole column, so its scrollbar runs full height: Save / Resume stick to its top and the
+      <div className="relative flex min-h-0 min-w-0 flex-1">
+        {/* one scroller for the whole column, so its scrollbar runs full height: Save / Resume stick to its top and the
           composer to its bottom, each over a fade, and the conversation passes under them */}
-      <main
-        ref={log}
-        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
-      >
-        <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
-          {actions}
-          <input
-            ref={file}
-            type="file"
-            accept=".ullm"
-            hidden
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) start(f).then(() => (e.target.value = ""));
-            }}
-          />
-        </div>
-
-        <div
-          aria-live="polite"
-          className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
+        <main
+          ref={log}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
         >
-          {shown.length ? (
-            shown.map((m, i) =>
-              m.role === "user" ? (
-                <p
-                  key={i}
-                  className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
-                >
-                  {m.content}
-                </p>
-              ) : (
-                // a reply streams in with every other token marked, then settles into plain text
-                <Fragment key={i}>
-                  <div
-                    className={cn(
-                      "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
-                      m.live &&
-                        "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
-                    )}
-                  >
-                    {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
-                  </div>
-                  {m.note && <p className="mt-2 text-[11px] text-muted-foreground">{m.note}</p>}
-                </Fragment>
-              ),
-            )
-          ) : noGpu ? (
-            <NoGpu api={noGpu.api} />
-          ) : (
-            <Note model={model} failed={failed} />
-          )}
-        </div>
-
-        {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
-            (keys from its fields bubble up here) */}
-        {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-        <form
-          onSubmit={send}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-            if (e.metaKey || e.ctrlKey || e.target === input.current) {
-              e.preventDefault();
-              e.currentTarget.requestSubmit();
-            }
-          }}
-          className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
-        >
-          <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
-            <textarea
-              ref={input}
-              rows={1}
-              placeholder="Ask something"
-              title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
-              aria-label="Message"
-              disabled={busy}
-              value={draft}
-              className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+          <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
+            {actions}
+            <input
+              ref={file}
+              type="file"
+              accept=".ullm"
+              hidden
               onChange={(e) => {
-                setDraft(e.target.value);
-                // it grows with what's typed, up to its max-height; a log at its end stays there
-                const l = log.current!,
-                  end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
-                e.target.style.height = "auto";
-                e.target.style.height = `${e.target.scrollHeight}px`;
-                if (end) l.scrollTop = l.scrollHeight;
+                const f = e.target.files?.[0];
+                if (f) start(f).then(() => (e.target.value = ""));
               }}
             />
-            <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
-              <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
-              <Button
-                // while a reply is written, Send is Stop (same size, so nothing moves)
-                type={writing ? "button" : "submit"}
-                onClick={writing ? () => (stop.current = true) : undefined}
-                disabled={busy && !writing}
-                aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
-                className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
-              >
-                {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
-                <span className="grid narrow:hidden">
-                  <span
-                    className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", writing && "invisible")}
+          </div>
+
+          <div
+            aria-live="polite"
+            className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
+          >
+            {shown.length ? (
+              shown.map((m, i) =>
+                m.role === "user" ? (
+                  <p
+                    key={i}
+                    className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
                   >
-                    Send
-                    <Kbd className={KBD}>
-                      {MAC ? <Command className="size-3.5" /> : "Ctrl"}
-                      <CornerDownLeft className="size-3.5" />
-                    </Kbd>
+                    {m.content}
+                  </p>
+                ) : (
+                  // a reply streams in with every other token marked, then settles into plain text
+                  <Fragment key={i}>
+                    <div
+                      className={cn(
+                        "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
+                        m.live &&
+                          "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
+                      )}
+                    >
+                      {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
+                    </div>
+                    {m.note && <p className="mt-2 text-[11px] text-muted-foreground">{m.note}</p>}
+                  </Fragment>
+                ),
+              )
+            ) : noGpu ? (
+              <NoGpu api={noGpu.api} />
+            ) : (
+              <Note model={model} failed={failed} />
+            )}
+          </div>
+
+          {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
+            (keys from its fields bubble up here) */}
+          {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+          <form
+            onSubmit={send}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+              if (e.metaKey || e.ctrlKey || e.target === input.current) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
+          >
+            <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
+              <textarea
+                ref={input}
+                rows={1}
+                placeholder="Ask something"
+                title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
+                aria-label="Message"
+                disabled={busy}
+                value={draft}
+                className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  // it grows with what's typed, up to its max-height; a log at its end stays there
+                  const l = log.current!,
+                    end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${e.target.scrollHeight}px`;
+                  if (end) l.scrollTop = l.scrollHeight;
+                }}
+              />
+              <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
+                <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
+                <Button
+                  // while a reply is written, Send is Stop (same size, so nothing moves)
+                  type={writing ? "button" : "submit"}
+                  onClick={writing ? () => (stop.current = true) : undefined}
+                  disabled={busy && !writing}
+                  aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
+                  className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
+                >
+                  {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
+                  <span className="grid narrow:hidden">
+                    <span
+                      className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", writing && "invisible")}
+                    >
+                      Send
+                      <Kbd className={KBD}>
+                        {MAC ? <Command className="size-3.5" /> : "Ctrl"}
+                        <CornerDownLeft className="size-3.5" />
+                      </Kbd>
+                    </span>
+                    <span
+                      className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", !writing && "invisible")}
+                    >
+                      Stop
+                      <Kbd className={KBD}>Esc</Kbd>
+                    </span>
                   </span>
-                  <span
-                    className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", !writing && "invisible")}
-                  >
-                    Stop
-                    <Kbd className={KBD}>Esc</Kbd>
+                  <span className="hidden narrow:contents">
+                    <span className="sr-only">{writing ? "Stop" : "Send"}</span>
+                    {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
                   </span>
-                </span>
-                <span className="hidden narrow:contents">
-                  <span className="sr-only">{writing ? "Stop" : "Send"}</span>
-                  {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
-                </span>
-              </Button>
+                </Button>
+              </div>
+            </div>
+            {/* an error gets a line of its own, under the box */}
+            {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
+          </form>
+        </main>
+        {/* a model loading: how far, over the column (the conversation stays under it, and carries over); it shows
+          only if loading takes a moment */}
+        {load && (
+          <div className="absolute inset-0 z-20 grid animate-in place-items-center bg-background/60 p-4 backdrop-blur-[2px] delay-300 duration-300 fade-in fill-mode-backwards">
+            <div className="w-[min(400px,100%)] rounded-[14px] border bg-card p-6 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)]">
+              <p className="text-muted-foreground">
+                {load.resuming ? "Resuming a saved conversation" : "Loading onto your GPU"}
+              </p>
+              <p className="mt-1 truncate font-serif text-[22px] leading-[1.3] font-semibold tracking-[-0.01em]">
+                {load.resuming ? "From your file" : repoName(model)}
+              </p>
+              <progress
+                aria-label="Weights loaded"
+                value={progress}
+                className="mt-5 block h-1 w-full appearance-none overflow-hidden rounded-full bg-border [&::-moz-progress-bar]:bg-meter [&::-webkit-progress-bar]:bg-border [&::-webkit-progress-value]:bg-meter"
+              />
+              <p className="mt-3 flex justify-between text-soft tabular-nums">
+                <span>{load.total ? `${mb(load.got)} of ${mb(load.total)} MB` : "Starting…"}</span>
+                {/* a fixed width: nothing moves when a digit is added */}
+                {load.total > 0 && <span className="w-[4ch] text-right">{Math.floor(progress * 100)}%</span>}
+              </p>
+              <p className="mt-4 leading-relaxed text-muted-foreground">
+                {turns.length ? "The conversation carries over." : "It downloads once; this browser keeps it."}
+              </p>
             </div>
           </div>
-          {/* an error gets a line of its own, under the box */}
-          {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
-        </form>
-      </main>
+        )}
+      </div>
     </div>
   );
 }

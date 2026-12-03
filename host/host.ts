@@ -107,7 +107,13 @@ export async function boot({
 
   const S = snap && (await unpack(snap));
   if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
-  const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`);
+  // progress: weights bytes as they arrive, so a download shows from its first MB (total: once every shard has answered)
+  let done = 0,
+    total = 0;
+  const files = await fetchModel(/^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`, (n) =>
+    onProgress("weights", (done += n), total),
+  );
+  total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory,
@@ -232,8 +238,6 @@ export async function boot({
   } catch (e) {
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
-  const total = files.reduce((a, f) => a + (f.size ?? 0), 0);
-  let done = 0;
   // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
   await Promise.all(
     files
@@ -272,7 +276,6 @@ export async function boot({
               device.queue.submit([e.finish()]);
             }
             at += n;
-            onProgress("weights", (done += n), total);
           }
         }
         s!.cancel();
@@ -503,7 +506,7 @@ export async function cachedModels() {
 
 // model repo -> file table: { name, bytes } (bytes = a whole small file, or just a shard's safetensors header;
 // shards also carry s, the stream positioned after the header, and size)
-async function fetchModel(base: string) {
+async function fetchModel(base: string, tick: (bytes: number) => void) {
   const get = (f: string) => cached(`${base}/${f}`);
   const files: File[] = [];
   await Promise.all(
@@ -523,7 +526,7 @@ async function fetchModel(base: string) {
     shards.map(async (name) => {
       const r = await get(name);
       if (!r.ok || !r.body) throw new Error(`${name}: ${r.status}`);
-      const s = stream(r.body);
+      const s = stream(r.body, tick);
       const n8 = (await s.take(8))!;
       const head = (await s.take(Number(new DataView(n8.buffer).getBigUint64(0, true))))!;
       const bytes = new Uint8Array(8 + head.length);
@@ -556,9 +559,9 @@ function pad4(a: Uint8Array<ArrayBuffer>) {
   return p;
 }
 
-// sequential reader over a fetch body: take(n) returns exactly n bytes (or skips them when keep = false)
+// sequential reader over a fetch body: take(n) returns exactly n bytes (or skips them when keep = false); tick: bytes read
 type Stream = ReturnType<typeof stream>;
-function stream(body: ReadableStream<Uint8Array>) {
+function stream(body: ReadableStream<Uint8Array>, tick: (bytes: number) => void) {
   const r = body.getReader();
   let cur: Uint8Array = new Uint8Array(0),
     at = 0;
@@ -570,6 +573,7 @@ function stream(body: ReadableStream<Uint8Array>) {
         if (at === cur.length) {
           const { done, value } = await r.read();
           if (done) throw new Error("weights: unexpected end of file");
+          tick(value.length);
           cur = value;
           at = 0;
         }
