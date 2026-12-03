@@ -47,7 +47,7 @@ if (model) {
     const r = await new Promise<Result>((done) => {
       const t = setInterval(() => {
         const o = frame.contentDocument?.getElementById("out");
-        if (!o || o.textContent === "running…") return;
+        if (!o?.className) return; // set with the result (its text can be caught half-parsed)
         clearInterval(t);
         done(JSON.parse(o.textContent!));
       }, 250);
