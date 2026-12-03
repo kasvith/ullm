@@ -30,8 +30,9 @@ bun run deploy     # build, then wrangler deploy to ullm.kasvith.me
 bun run typecheck
 ```
 
-Cloudflare Workers Builds (Worker `ullm`): the default `bun run build` and `npx wrangler deploy`; the build installs
-Rust there (`WORKERS_CI` set, no `cargo`).
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) builds every push and deploys it with wrangler: main to
+ullm.kasvith.me, other branches as Previews at `https://<branch>-ullm.kasvith.workers.dev`. It needs the repository
+secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
 Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 
