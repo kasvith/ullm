@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal, Square } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
@@ -49,7 +49,8 @@ const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.r
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
 const repoName = (id: string) => id.split("/").pop()!;
 
-type Turn = Message & { tokens?: string[]; live?: boolean }; // tokens: replies generated here, shown token by token
+// tokens: replies generated here, shown token by token; note: how a reply ended, shown under it
+type Turn = Message & { tokens?: string[]; live?: boolean; note?: string };
 type Status = { text: string; bad?: boolean };
 type Load = { got: number; total: number; resuming: boolean }; // weights streaming in
 const plain = (turns: Turn[]): Message[] => turns.map(({ role, content }) => ({ role, content })); // what templates and snapshots get
@@ -70,7 +71,7 @@ export function App() {
   const [rate, setRate] = useState<number | null>(null); // decode tokens/s of that reply, or of the last one
   const [busy, setBusy] = useState(true);
   const [load, setLoad] = useState<Load | null>({ got: 0, total: 0, resuming: false }); // null when idle
-  const [status, setStatus] = useState<Status>({ text: "Enter to send" });
+  const [status, setStatus] = useState<Status>({ text: "" }); // the panel's speed line shows it; an error gets a line under the composer
   const [draft, setDraft] = useState("");
   const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, 0));
   const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), 256));
@@ -83,7 +84,6 @@ export function App() {
   const template = useMemo(() => llm && chatTemplate(llm.meta), [llm]);
   const prompt = (convo: Turn[]) => (template ? template(plain(convo)) : convo.map((m) => m.content).join("")); // base model: plain continuation
 
-  // Load `model` from the HF mirror, or resume a snapshot file (runtime + this chat). A failed resume keeps the current one.
   // boot a model in this page: on load, for another model or weights (the conversation carries over: every reply
   // prefills it in full), or from a saved file
   async function start(snap?: Blob, want = snap ? { model, quant } : wanted()) {
@@ -176,24 +176,27 @@ export function App() {
     setBusy(true);
     setTurns(convo);
     setReply([]);
+    setStatus({ text: "" });
     stop.current = false;
     const tokens: string[] = [];
     let t = 0,
-      n = 0; // rate counts decode only, from the first token
+      n = 0, // rate counts decode only, from the first token
+      tps = 0;
     try {
       for await (const s of llm.generate(prompt(convo), { temp, max })) {
         tokens.push(s);
         setReply([...tokens]);
         if (!n++) t = performance.now();
-        else setRate((n - 1) / ((performance.now() - t) / 1e3));
-        setStatus({ text: `${n} tokens` });
+        else setRate((tps = (n - 1) / ((performance.now() - t) / 1e3)));
         // leaving the loop ends the generator where it waits; the next reply's prefill re-syncs the KV to the text kept
-        if (stop.current) {
-          setStatus({ text: `Stopped after ${n} tokens` });
-          break;
-        }
+        if (stop.current) break;
       }
-      setTurns([...convo, { role: "assistant", content: tokens.join(""), tokens }]);
+      const note = stop.current
+        ? `Stopped at ${n} tokens`
+        : n >= max
+          ? `${n} tokens: the longest reply allowed`
+          : `${n} tokens at ${tps.toFixed(0)} tokens/s`;
+      setTurns([...convo, { role: "assistant", content: tokens.join(""), tokens, note }]);
     } catch (err) {
       setTurns(turns); // drop the failed turn, give the text back
       setDraft(msg);
@@ -219,6 +222,7 @@ export function App() {
   }
 
   // The live reply sits where its finished turn will, so the same element just drops `live` and its marks fade.
+  const line = (!status.bad && status.text) || (rate != null ? `${rate.toFixed(0)} tokens/s in the last reply` : "");
   const shown: Turn[] = reply ? [...turns, { role: "assistant", content: "", tokens: reply, live: true }] : turns;
   const progress = load ? (load.total ? load.got / load.total : 0) : llm ? 1 : 0;
   const fileBits = llm?.meta["config.json"]?.torch_dtype === "float32" ? "32-bit" : "16-bit"; // quant 0 keeps the files' type
@@ -311,14 +315,16 @@ export function App() {
                   once loaded doesn't move anything */}
               <p className="font-serif text-[17px] leading-normal text-soft">{fact}</p>
               {/* always there, so nothing moves when a reply starts */}
-              <p className={cn("flex h-[18px] items-center gap-2.5", reply ? "text-meter" : "text-muted-foreground")}>
-                {(reply || rate != null) && (
+              {/* the live speed while a reply is written; otherwise the latest on the model: loaded, saved, or the
+                  last reply's speed */}
+              <p className={cn("flex h-[18px] items-center gap-2.5", writing ? "text-meter" : "text-muted-foreground")}>
+                {(writing || line) && (
                   <span
                     aria-hidden
-                    className={cn("size-2 rounded-[2px]", reply ? "bg-meter" : "bg-muted-foreground/40")}
+                    className={cn("size-2 rounded-[2px]", writing ? "bg-meter" : "bg-muted-foreground/40")}
                   />
                 )}
-                {rate != null && `${rate.toFixed(0)} tokens/s${reply ? "" : " in the last reply"}`}
+                {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
               </p>
             </div>
             <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
@@ -383,16 +389,18 @@ export function App() {
                 </p>
               ) : (
                 // a reply streams in with every other token marked, then settles into plain text
-                <div
-                  key={i}
-                  className={cn(
-                    "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
-                    m.live &&
-                      "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
-                  )}
-                >
-                  {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
-                </div>
+                <Fragment key={i}>
+                  <div
+                    className={cn(
+                      "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
+                      m.live &&
+                        "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
+                    )}
+                  >
+                    {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
+                  </div>
+                  {m.note && <p className="mt-2 text-[11px] text-muted-foreground">{m.note}</p>}
+                </Fragment>
               ),
             )
           ) : (
@@ -414,7 +422,7 @@ export function App() {
           }}
           className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
         >
-          <div className="rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
+          <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
             <textarea
               ref={input}
               rows={1}
@@ -436,21 +444,13 @@ export function App() {
             />
             <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
               <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
-              <output
-                className={cn(
-                  "ml-auto min-w-[11ch] text-right whitespace-nowrap tabular-nums narrow:hidden",
-                  status.bad && "text-destructive",
-                )}
-              >
-                {status.text}
-              </output>
               <Button
                 // while a reply is written, Send is Stop (same size, so nothing moves)
                 type={writing ? "button" : "submit"}
                 onClick={writing ? () => (stop.current = true) : undefined}
                 disabled={busy && !writing}
                 aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
-                className="h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
+                className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
               >
                 {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
                 <span className="grid narrow:hidden">
@@ -477,7 +477,8 @@ export function App() {
               </Button>
             </div>
           </div>
-          {status.bad && <p className="mt-2 hidden px-1 text-destructive narrow:block">{status.text}</p>}
+          {/* an error gets a line of its own, under the box */}
+          {status.bad && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
         </form>
       </main>
     </div>
@@ -580,10 +581,12 @@ function Settings({
           className="h-11 gap-2.5 rounded-[10px] px-3 text-xs font-normal text-soft hover:bg-secondary narrow:order-1 narrow:size-11 narrow:p-0 dark:hover:bg-secondary"
         >
           <SlidersHorizontal className="size-[18px] narrow:size-5" />
+          {/* shorter as the composer narrows, so the status beside it always fits */}
           <span className="tabular-nums narrow:hidden">
-            <span className="narrow:hidden">Temperature </span>
-            {t}, <span className="narrow:hidden">up to </span>
-            {max} tokens
+            <span className="@max-[36rem]:hidden">Temperature </span>
+            {t}, <span className="@max-[36rem]:hidden">up to </span>
+            {max}
+            <span className="@max-[28rem]:hidden"> tokens</span>
           </span>
         </Button>
       </PopoverTrigger>
