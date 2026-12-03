@@ -22,6 +22,7 @@ for (const f of (await readdir(`${root}/check/refs`)).filter((n) => n.endsWith("
   const m = f.slice(0, -5).replace("__", "/");
   if (quant && m.endsWith("-tiny")) continue;
   const p = Bun.spawn(["bun", import.meta.path, m, ...(quant ? ["--quant", String(quant)] : [])], {
+    env: process.env, // with dawn.ts's ULLM_GPU_LOCK: Bun.spawn's default env is the one the process started with
     stdout: "pipe",
     stderr: "pipe",
   });
