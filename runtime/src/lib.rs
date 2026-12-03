@@ -244,20 +244,18 @@ impl Rt {
     #[allow(clippy::too_many_arguments)]
     fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
         let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
-        // Lanes per row, rows per thread: measured on Qwen2.5-0.5B and Llama-3.2-1B, M1 Pro, q4/q8/bf16: 8 lanes, and 2
-        // rows where the matrix is taller than wide (gate/up, qkv, lm_head: x loads shared by 2 rows), else 1 (down,
-        // o: workgroups enough). GPU ms per token, vs 16 lanes and 2 rows unless few workgroups: Qwen2.5 q4 5.02 ->
-        // 4.41, q8 5.52 -> 5.16, bf16 7.44 -> 6.92; Llama q4 8.22 -> 7.68, q8 9.50 -> 9.45. 32 lanes: slower;
-        // 4 rows: gate/up 7x slower (the row arrays spill).
+        // Lanes per row: measured on Qwen2.5-0.5B and Llama-3.2-1B, M1 Pro, q4/q8/bf16: 8 beat 16 and 32. A row per
+        // thread: with x in workgroup memory, 2 rows sharing a thread's x loads no longer pay for the workgroups they
+        // cost (GPU ms per token, Qwen2.5 q4: 4.34 -> 4.20).
         let lpr = 8;
-        let rpt = if rows > cols { 2 } else { 1 };
         let lanesum = if self.sg >= lpr {
             format!("enable subgroups;\nconst SEG = {lpr}u;\nfn lanesum(v: vec3f) -> vec3f {{ var a = v; for (var k = SEG / 2u; k > 0u; k >>= 1u) {{ a += subgroupShuffleXor(a, k); }} return a; }}")
         } else {
             "const SEG = 1u;\nfn lanesum(v: vec3f) -> vec3f { return v; }".into()
         };
-        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const R = {rpt}u;\n{lanesum}\n{}", w.quad.dotq));
-        let wgs = rows.div_ceil(rpt * 256 / lpr);
+        let tq = (cols / w.quad.per).min(2048 / w.quad.per); // x tiles: 8 KB
+        let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}", w.quad.dotq));
+        let wgs = rows.div_ceil(256 / lpr);
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }
     // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows])
