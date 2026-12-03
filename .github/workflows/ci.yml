@@ -1,6 +1,6 @@
 # Every push and pull request: the wasm build, lint and typecheck, the production build. Pushes to main also publish the
-# wasm to GHCR (ghcr.io/kasvith/ullm-wasm), tagged with runtime/'s git tree hash: a commit that doesn't touch runtime/
-# has the same tag as the last one that did. The WebGPU checks (/check) need a GPU: run them by hand.
+# wasm to GitHub's npm registry as @kasvith/ullm-wasm@0.0.0-runtime-<runtime/'s git tree hash>: a commit that doesn't
+# touch runtime/ has the same version as the last one that did. The WebGPU checks (/check) need a GPU: run them by hand.
 name: ci
 on: [push, pull_request]
 jobs:
@@ -14,18 +14,17 @@ jobs:
       - name: wasm
         working-directory: runtime
         run: rustup toolchain install && cargo build --release --target wasm32-unknown-unknown
-      - uses: oras-project/setup-oras@v1
-        if: github.ref == 'refs/heads/main' && github.repository == 'kasvith/ullm'
       - name: publish wasm
         if: github.ref == 'refs/heads/main' && github.repository == 'kasvith/ullm'
         working-directory: runtime/target/wasm32-unknown-unknown/release
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ref=ghcr.io/kasvith/ullm-wasm:$(git rev-parse HEAD:runtime)
-          oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
-          if oras manifest fetch "$ref" > /dev/null 2>&1; then echo "$ref: already published"; exit; fi
-          oras push "$ref" ullm.wasm:application/wasm --annotation org.opencontainers.image.source=https://github.com/kasvith/ullm
+          v=0.0.0-runtime-$(git rev-parse HEAD:runtime)
+          echo "//npm.pkg.github.com/:_authToken=$TOKEN" > ~/.npmrc
+          if npm view "@kasvith/ullm-wasm@$v" version --registry https://npm.pkg.github.com > /dev/null 2>&1; then echo "$v: already published"; exit; fi
+          echo '{"name":"@kasvith/ullm-wasm","version":"'$v'","files":["ullm.wasm"],"repository":"github:kasvith/ullm","publishConfig":{"registry":"https://npm.pkg.github.com"}}' > package.json
+          npm publish --tag latest
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run check
