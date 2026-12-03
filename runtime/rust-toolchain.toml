@@ -1,0 +1,5 @@
+# rustup reads this: stable Rust with the wasm target (the runtime builds to wasm32-unknown-unknown)
+[toolchain]
+channel = "stable"
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

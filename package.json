@@ -4,6 +4,8 @@
   "scripts": {
     "dev": "bun --bun vite",
     "build": "bun --bun vite build",
+    "deploy": "bun run build && wrangler deploy",
+    "cf:build": "command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown; PATH=\"$HOME/.cargo/bin:$PATH\" bun run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -20,6 +22,7 @@
   },
   "devDependencies": {
     "@babel/core": "^8.1.5",
+    "@cloudflare/vite-plugin": "^1.70.2",
     "@rolldown/plugin-babel": "^0.3.2",
     "@tailwindcss/vite": "^4.3.5",
     "@types/babel__core": "^7.20.5",
@@ -30,7 +33,8 @@
     "@webgpu/types": "^0.1.74",
     "babel-plugin-react-compiler": "^1.0.0",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.1",
+    "wrangler": "^4.170.0"
   },
   "type": "module"
 }

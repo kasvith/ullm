@@ -4,7 +4,7 @@
 //  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
 //  /check/refs.json   the reference files the check page compares against
 //  /check             -> /check/ (the check page)
-// `vite build` emits ullm.wasm next to the pages.
+// `vite build` emits ullm.wasm next to the app.
 import { spawnSync } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";

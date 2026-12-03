@@ -22,9 +22,13 @@ Needs [Bun](https://bun.sh), Rust with the `wasm32-unknown-unknown` target, and 
 ```sh
 bun install
 bun run dev        # http://127.0.0.1:8080 (chat) and /check (all reference checks)
-bun run build      # dist/
+bun run build      # dist/: the Cloudflare Worker's static assets (wrangler.jsonc)
+bun run deploy     # build, then wrangler deploy to ullm.kasvith.me
 bun run typecheck
 ```
+
+Cloudflare Workers Builds (Worker `ullm`): build command `bun run cf:build` (installs Rust if the image has none),
+deploy command `npx wrangler deploy`.
 
 Reference outputs for a model (needs [uv](https://docs.astral.sh/uv/)):
 

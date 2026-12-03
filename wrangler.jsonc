@@ -1,0 +1,10 @@
+// Cloudflare Worker for the app at ullm.kasvith.me: static assets only (no Worker script), the SPA's index.html for
+// any other path. `bun run build` writes the deployable output (Vite with @cloudflare/vite-plugin, which also sets
+// the assets directory); `bun run deploy` builds and ships it.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ullm",
+  "compatibility_date": "2026-12-03",
+  "assets": { "not_found_handling": "single-page-application" },
+  "routes": [{ "pattern": "ullm.kasvith.me", "custom_domain": true }]
+}
