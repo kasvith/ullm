@@ -1,8 +1,8 @@
-// argmax: index of the largest logit, the last one on ties (like the CPU sampler's max_by). One workgroup, vec4 loads
-// (the buffer is padded to 16 bytes; past V is skipped): a quarter of the serial loads, 0.28 -> 0.08 ms for 152k
-// logits.
-// consts: V
-@group(0) @binding(0) var<storage, read> lg: array<vec4f>;
+// argmax: index of the largest logit, the last one on ties (like the CPU sampler's max_by), from the N (value bits,
+// index) pairs lm_head's matvec leaves, its workgroups' largest rows: a few thousand instead of the whole vocab (one
+// workgroup walking 152k logits took 0.09 ms of each token on its own).
+// consts: N
+@group(0) @binding(0) var<storage, read> part: array<vec2u>;
 @group(0) @binding(1) var<storage, read_write> best: array<u32>;
 var<workgroup> bv: array<f32, 256>;
 var<workgroup> bi: array<u32, 256>;
@@ -11,11 +11,9 @@ var<workgroup> bi: array<u32, 256>;
 fn main(@builtin(local_invocation_index) t: u32) {
   var v = -3.4e38;
   var i = 0u;
-  for (var j = t; j < (V + 3u) / 4u; j += 256u) {
-    let x = lg[j];
-    for (var c = 0u; c < 4u; c++) {
-      if (4u * j + c < V && x[c] >= v) { v = x[c]; i = 4u * j + c; }
-    }
+  for (var j = t; j < N; j += 256u) {
+    let x = part[j];
+    if (bitcast<f32>(x.x) >= v) { v = bitcast<f32>(x.x); i = x.y; }
   }
   bv[t] = v;
   bi[t] = i;

@@ -7,8 +7,9 @@
 // LPR lanes per row, 16-byte weight loads; 2D grid past 65535 workgroups. A row's lanes are summed by lanesum (with
 // subgroups: a shuffle butterfly over SEG = LPR lanes, which a subgroup holds as consecutive invocations), then per
 // SEG lanes in the epilogue (without: SEG = 1).
-// consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, LPR, SEG, ADD, GLU, NORM, EPS.
-// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum
+// AM (lm_head): each workgroup's largest row, as (value bits, index; the last on ties), goes to amax, for argmax.
+// consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, LPR, SEG, ADD, GLU, NORM, EPS, AM.
+// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum, amax
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
@@ -16,6 +17,7 @@ alias XS = array<vec4f, PER / 4u>; // x for one chunk
 const P4 = PER / 4u;
 var<workgroup> xw: array<vec4f, TQ * P4>;
 var<workgroup> red: array<vec3f, 256 / SEG>; // per SEG lanes: dot, up dot, sum of squares
+var<workgroup> am: array<vec2u, 256 / LPR>;   // AM: each row's (value bits, index)
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
@@ -43,14 +45,29 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   s = lanesum(s);
   if (t % SEG == 0u) { red[t / SEG] = s; }
   workgroupBarrier();
-  if (lane == 0u && r < ROWS) {
-    var v = vec2f(0.0);
-    for (var g = t / SEG; g < (t + LPR) / SEG; g++) { v += red[g].xy; }
-    if (NORM) {
-      var ss = 0.0;
-      for (var g = 0u; g < 256u / SEG; g++) { ss += red[g].z; } // every thread's share of x
-      v *= inverseSqrt(ss / f32(COLS) + EPS);
+  if (lane == 0u) {
+    var out = -3.4e38; // rows past the end: never the largest
+    if (r < ROWS) {
+      var v = vec2f(0.0);
+      for (var g = t / SEG; g < (t + LPR) / SEG; g++) { v += red[g].xy; }
+      if (NORM) {
+        var ss = 0.0;
+        for (var g = 0u; g < 256u / SEG; g++) { ss += red[g].z; } // every thread's share of x
+        v *= inverseSqrt(ss / f32(COLS) + EPS);
+      }
+      if (GLU) { out = act(v.x) * v.y; } else if (ADD) { out = y[r] + (v.x + bias(r)); } else { out = act(v.x + bias(r)); }
+      y[r] = out;
     }
-    if (GLU) { y[r] = act(v.x) * v.y; } else if (ADD) { y[r] += v.x + bias(r); } else { y[r] = act(v.x + bias(r)); }
+    if (AM) { am[t / LPR] = vec2u(bitcast<u32>(out), r); }
+  }
+  if (AM) {
+    workgroupBarrier();
+    if (t == 0u) {
+      var best = am[0];
+      for (var i = 1u; i < 256u / LPR; i++) {
+        if (bitcast<f32>(am[i].x) >= bitcast<f32>(best.x)) { best = am[i]; }
+      }
+      amax(wg.x + wg.y * 65535u, best);
+    }
   }
 }

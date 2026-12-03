@@ -259,10 +259,17 @@ impl Rt {
     }
     // decode: y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = act(W[r,:]·x) * (up[r,:]·x); else act: y[r] =
     // act(W[r,:]·x + bias[r]). norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of
-    // its own to wait for.
+    // its own to wait for. am (lm_head): each workgroup's largest row and its index go there, for argmax.
     #[allow(clippy::too_many_arguments)]
-    fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool) {
-        let (head, extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
+    fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool, am: Option<u32>) {
+        let (mut head, mut extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
+        head += &match am {
+            Some(b) => {
+                extra.push(b);
+                format!("const AM = true;\n@group(0) @binding({}) var<storage, read_write> M: array<vec2u>;\nfn amax(i: u32, v: vec2u) {{ M[i] = v; }}\n", 2 + extra.len())
+            }
+            None => "const AM = false;\nfn amax(i: u32, v: vec2u) {}\n".into(),
+        };
         // Lanes per row: measured on Qwen2.5-0.5B and Llama-3.2-1B, M1 Pro, q4/q8/bf16: 8 beat 16 and 32. A row per
         // thread: with x in workgroup memory, 2 rows sharing a thread's x loads no longer pay for the workgroups they
         // cost (GPU ms per token, Qwen2.5 q4: 4.34 -> 4.20).
@@ -275,6 +282,7 @@ impl Rt {
         let tq = (cols / w.quad.per).min(2048 / w.quad.per); // x tiles: 8 KB
         let k = self.kernel(include_str!("wgsl/matvec.wgsl"), &format!("{head}const LPR = {lpr}u; const TQ = {tq}u;\n{lanesum}\n{}\nfn xsc(j: u32) -> vec4f {{ return {}; }}", w.quad.dotq, w.quad.xsc));
         let wgs = rows.div_ceil(256 / lpr);
+        assert!(am.is_none() || 256 / lpr == 32, "matvec: lm_head's argmax parts are per 32 rows");
         self.op(k, &[vec![w.buf, x, y], extra].concat(), wgs.min(65535), wgs.div_ceil(65535));
     }
     // prefill: the same for each row of x and y ([CHUNK, cols] and [CHUNK, rows]), per program (PRE): as matmul.wgsl's
@@ -650,19 +658,19 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         } else {
             x
         };
-        r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
+        r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false, None);
         let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} {dec}\n{}", qkn(6)));
         let bg = r.bind(k_attn, &[vec![p, rope_tab, qkv, kc, vc, part], qk_bufs.clone()].concat());
         r.prog.push([bg, nkv, 1, splits]);
         r.op(k_merge, &[p, part, att], nh, 1);
         if !ln {
-            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
+            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true, None);
         }
-        r.matvec(m1, up, true, m1_b, n_post, src, g, f, d, false);
+        r.matvec(m1, up, true, m1_b, n_post, src, g, f, d, false, None);
         if ln {
-            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
+            r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true, None);
         }
-        r.matvec(m2, None, false, m2_b, None, g, x, d, f, true);
+        r.matvec(m2, None, false, m2_b, None, g, x, d, f, true, None);
 
         // prefill: the same over a chunk of tokens
         let src = if let Some((nw, nb)) = ln_in {
@@ -692,10 +700,13 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     norm(&mut r, w(&format!("{fin}.weight")), get(&format!("{fin}.bias")), x, xn, false);
     let head = if head_name == embed_name { embed } else { mat(head_name, eb) };
     let head_b = get("lm_head.bias"); // Phi
-    r.matvec(head, None, false, head_b, None, xn, r.logits_buf, vocab, d, false); // final norm stays a dispatch: lm_head has ~40k workgroups
-    assert!(vocab >= 256, "vocab under 256");
-    let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const V = {vocab}u;"));
-    r.op(k_argmax, &[r.logits_buf, r.best_buf], 1, 1);
+    let parts = vocab.div_ceil(32); // lm_head's workgroups (matvec: 32 rows each), each leaving its largest row
+    let am = buf(parts * 8);
+    // the final norm stays a dispatch: fused, each of lm_head's ~5k workgroups norms x again (Qwen2.5-0.5B q4: lm_head
+    // 0.85 -> 0.95 GPU ms per token, for the norm's 0.03)
+    r.matvec(head, None, false, head_b, None, xn, r.logits_buf, vocab, d, false, Some(am));
+    let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const N = {parts}u;"));
+    r.op(k_argmax, &[am, r.best_buf], 1, 1);
     let tail = r.prog[tail..].to_vec(); // final norm, lm_head, argmax: prefill's last token goes through them too
     for p in &mut r.pre {
         p.extend(&tail);
