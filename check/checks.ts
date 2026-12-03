@@ -1,6 +1,6 @@
 // checks: one model against its reference, check/refs/<org>__<repo>.json (from check/ref.py): tokenizer cases, the
-// prompt's ids, the chat template, greedy generation and a long multi-chunk prompt, token for token; the KV cache
-// must come out the same when the prompt was cached. Then a snapshot mid-generation resumes in a fresh runtime, and
+// prompt's ids, the chat template, greedy generation and a long multi-chunk prompt, token for token; a prompt's KV
+// cache must come out the same however it was chunked. Then a snapshot mid-generation resumes in a fresh runtime, and
 // its tokens must equal one uninterrupted run.
 // quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
 // teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
@@ -64,14 +64,8 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
       if (!res.gen_ok) res.want = ref.text;
       res.prefill_ms = Math.round(first - t);
       res.decode_tok_s = +((n - 1) / ((end - first) / 1e3)).toFixed(1);
-      // the same prompt again, its KV cached but the last token (a new chat): the cache must not change a bit of it
-      const kv = async () => {
-        for await (const _ of llm!.generate(ref.prompt, { temp: 0, max: 1 }));
-        return new Uint8Array(await (await llm!.snapshot()).arrayBuffer());
-      };
-      llm.reset();
-      res.again_ok = Bun.deepEquals(await kv(), await kv());
     }
+    res.chunks_ok = await chunked(llm, ref.long?.prompt_ids ?? ref.prompt_ids);
     if (quant && ref.text != null) {
       // each step adds one reference token, so it's one prefill step (KV for the rest is reused); no pick = eos
       const ended = ref.gen_ids.length < 48; // ref.py's max_new_tokens: shorter means it ended with eos
@@ -104,7 +98,7 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
       res.prompt_ok &&
       res.template_ok &&
       res.gen_ok !== false &&
-      res.again_ok !== false &&
+      res.chunks_ok &&
       res.long_ok !== false &&
       res.agree_ok !== false &&
       res.snap_ok;
@@ -117,7 +111,22 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
 
 /** a result as one line */
 export const row = (r: Result, quant: number) =>
-  `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} again=${r.again_ok}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+  `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} chunks=${r.chunks_ok}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+
+// A prompt's KV is bit for bit the same however it was chunked: whole, or grown a cut at a time, as a chat grows (the
+// last token alone, as a new chat with the same prompt runs it, too). Prefill has a program per chunk size (lib.rs PRE).
+async function chunked(llm: Runtime, src: number[]) {
+  const ids = Array.from({ length: 420 }, (_, i) => src[i % src.length]!);
+  const kv = async (cuts: number[]) => {
+    llm.reset();
+    for (const at of cuts) for await (const _ of llm.generate(ids.slice(0, at), { max: 1 }));
+    return new Uint8Array(await (await llm.snapshot()).arrayBuffer());
+  };
+  const cuts = [37, 38, 54, 102, 107, 235, 237, 268, 301, 365, 368, 385, 393, 402, 419, 420];
+  const ok = Bun.deepEquals(await kv([420]), await kv(cuts));
+  llm.reset();
+  return ok;
+}
 
 // speed deep into a context: DEEP tokens of the long prompt over and over, then up to 64 greedy ones
 async function deep(llm: Runtime, ids: number[]) {

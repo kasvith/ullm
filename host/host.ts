@@ -413,7 +413,7 @@ export async function boot({
       const code = codes[binds[bg]![2]]!,
         c = (n: string) => code.match(new RegExp(`const ${n} = (\\w+)`))?.[1]?.replace(/u$/, "");
       const name = code.match(/^\/\/ (\w+):/m)?.[1] ?? "?";
-      return name === "matvec" || name === "matmul"
+      return name.startsWith("mat")
         ? `${name} ${c("ROWS")}x${c("COLS")}${c("GLU") === "true" ? " gate/up" : ""}`
         : name;
     };

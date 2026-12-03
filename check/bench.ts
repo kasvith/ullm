@@ -1,11 +1,12 @@
 // bench: the runtime's speed on this machine's GPU, without a browser: host.ts on Dawn (dawn.ts), with the models
 // already in models/hf. Per model and precision: load time; prefill tok/s of the ref's long prompt (~350 tokens), of
 // ~1500 tokens and of 4096 where the context takes it (attention's share grows with length); decode tok/s after the
-// ref's chat prompt, ~1500 tokens deep and 4096 deep where the context takes it (64 tokens each). Best of 3: the GPU is shared, and others only ever slow a
-// run down. Prints a table, each number with its change against the last run of the same model and precision, kept in
-// bench.json (gitignored; --base <a saved one>: against that instead).
-// --profile: per-kernel GPU ms (host.ts's profile()) of decode (short, 1500 and 4096 deep) and of prefill's last chunk
-// (at 1500 and 4096).
+// ref's chat prompt, ~1500 tokens deep and 4096 deep where the context takes it (64 tokens each); first +n: ms to a
+// chat follow-up's first token, n = 1, 16 or 48 new prompt tokens on the long prompt, cached. Best of 3: the GPU is
+// shared, and others only ever slow a run down. Prints a table, each number with its change against the last run of
+// the same model and precision, kept in bench.json (gitignored; --base <a saved one>: against that instead).
+// --profile: per-kernel GPU ms (host.ts's profile()) of decode (short, 1500 and 4096 deep), of prefill's last chunk
+// (at 1500 and 4096) and of a follow-up's 16 tokens.
 //   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
@@ -64,7 +65,15 @@ for (const [model, quant] of runs) {
     if (ids.length < 16) console.error(`  decode: only ${ids.length} tokens before eos`);
     return (ids.length - 1) / ((now() - t) / 1e3);
   };
+  // a chat follow-up's first token: n new prompt tokens on the long prompt, cached. ms
+  const follow = async (n: number) => {
+    await prefill(long);
+    t = now();
+    for await (const _ of llm.generate(rep(long.length + n), { max: 1 }));
+    return now() - t;
+  };
   const reps: number[][] = [],
+    firsts: number[][] = [],
     far = llm.ctx > LONG ? rep(LONG) : null;
   for (let i = 0; i < 3; i++) {
     await prefill(ref.prompt_ids);
@@ -73,8 +82,10 @@ for (const [model, quant] of runs) {
       c = far ? await prefill(far) : 0,
       cd = far ? await decode() : 0;
     reps.push([a, await prefill(deep), c, short, await decode(), cd]);
+    firsts.push([await follow(1), await follow(16), await follow(48)]);
   }
   const [pre, preDeep, preLong, dec, decDeep, decLong] = reps[0]!.map((_, j) => Math.max(...reps.map((r) => r[j]!)));
+  const [f1, f16, f48] = firsts[0]!.map((_, j) => Math.min(...firsts.map((r) => r[j]!)));
   const r: Record<string, any> = {
     "load s": load,
     "prefill ~350": pre,
@@ -83,6 +94,9 @@ for (const [model, quant] of runs) {
     "decode short": dec,
     [`decode ${DEEP}`]: decDeep,
     ...(far && { [`decode ${LONG}`]: decLong }),
+    "first +1": f1,
+    "first +16": f16,
+    "first +48": f48,
   };
   results[key] = r;
   const vs = (k: string, v: number) => {
@@ -100,6 +114,8 @@ for (const [model, quant] of runs) {
     p[`decode ${DEEP}`] = await llm.profile();
     await prefill(deep);
     p[`prefill ${DEEP}, last chunk`] = await llm.profile();
+    await follow(16);
+    p["first +16"] = await llm.profile();
     if (far) {
       await prefill(far);
       p[`prefill ${LONG}, last chunk`] = await llm.profile();
@@ -116,7 +132,7 @@ for (const [model, quant] of runs) {
   }
   llm.device.destroy();
 }
-console.log("tok/s, but load s");
+console.log("tok/s, but load s, and first: ms to a follow-up's first token, n new prompt tokens on ~350 cached");
 console.table(rows);
 await Bun.write(`${root}/bench.json`, JSON.stringify({ ...last, ...results }, null, 1));
 process.exit(); // Dawn keeps the event loop alive
