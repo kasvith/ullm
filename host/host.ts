@@ -37,7 +37,7 @@ type Exports = {
   out_ptr(): number;
   out_len(): number;
 };
-type Upload = { b: number; off: number; n: number };
+type Upload = { b: number; off: number; n: number; dst: number };
 type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
 type SnapHead = { unllm: 1; meta: Meta; app: unknown; mem: number; bufs: number[]; kernels: string[]; binds: [number, number[]][]; parts: number[] };
 type Bind = [GPUComputePipeline, GPUBindGroup, number, number[]]; // pipeline, group, kernel handle, buffer handles
@@ -109,7 +109,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
     },
     gpu_buf: (size: number) => mk.buf(Math.ceil(size / 16) * 16 || 16),
     gpu_write: (b: number, off: number, p: number, n: number) => device.queue.writeBuffer(bufs[b]!, off, u8(p, n)),
-    gpu_upload: (b: number, f: number, off: number, n: number) => files[f]!.uploads!.push({ b, off, n }), // runs after init(): see below
+    gpu_upload: (b: number, f: number, off: number, n: number, dst = 0) => files[f]!.uploads!.push({ b, off, n, dst }), // runs after init(): see below
     gpu_kernel: (p: number, n: number) => mk.kernel(str(p, n)),
     gpu_bind: (k: number, p: number, n: number) => mk.bind(k, [...u32(p, n)]),
     gpu_run: (p: number, n: number) => {
@@ -180,7 +180,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
         await s!.take(u.off - s!.pos, false); // skip tensors the model doesn't use
         for (let at = 0; at < u.n; ) {
           const n = Math.min(u.n - at, CHUNK), chunk = (await s!.take(n))!;
-          device.queue.writeBuffer(bufs[u.b]!, at, n % 4 ? pad4(chunk) : chunk);
+          device.queue.writeBuffer(bufs[u.b]!, u.dst + at, n % 4 ? pad4(chunk) : chunk);
           at += n;
           onProgress("weights", (done += n), total);
         }

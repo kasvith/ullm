@@ -16,7 +16,7 @@ unsafe extern "C" {
     fn file_read(f: u32, off: f64, p: *mut u8, n: usize);
     fn gpu_buf(size: f64) -> u32;
     fn gpu_write(b: u32, off: u32, p: *const u8, n: usize);
-    fn gpu_upload(b: u32, f: u32, off: f64, n: f64);
+    fn gpu_upload(b: u32, f: u32, off: f64, n: f64, dst: f64);
     fn gpu_kernel(p: *const u8, n: usize) -> u32;
     fn gpu_bind(k: u32, bufs: *const u32, n: usize) -> u32;
     fn gpu_run(prog: *const u32, n: usize);
@@ -278,12 +278,19 @@ pub extern "C" fn init(ctx: u32) {
             tensors.insert(name.clone(), t);
         }
     }
-    let get = |name: &str| -> Option<W> {
-        let t = tensors.get(name)?;
-        let g = unsafe { gpu_buf(t.len) };
-        unsafe { gpu_upload(g, t.file, t.off, t.len) };
-        Some(W { buf: g, ty: dtype_wgsl(&t.dtype), quad: dtype_quad(&t.dtype) })
+    // tensors back to back in one GPU buffer (q/k/v: one matvec); None if any is missing
+    let cat = |names: &[String]| -> Option<W> {
+        let ts = names.iter().map(|n| tensors.get(n)).collect::<Option<Vec<_>>>()?;
+        assert!(ts.iter().all(|t| t.dtype == ts[0].dtype && t.len % 4.0 == 0.0), "{names:?}: mixed dtypes, or odd sizes");
+        let g = unsafe { gpu_buf(ts.iter().map(|t| t.len).sum()) };
+        let mut at = 0.0;
+        for t in &ts {
+            unsafe { gpu_upload(g, t.file, t.off, t.len, at) };
+            at += t.len;
+        }
+        Some(W { buf: g, ty: dtype_wgsl(&ts[0].dtype), quad: dtype_quad(&ts[0].dtype) })
     };
+    let get = |name: &str| cat(&[name.into()]);
     let w = |name: &str| get(name).unwrap_or_else(|| panic!("missing tensor {name}"));
 
     let embed_name = "model.embed_tokens.weight";
@@ -312,44 +319,49 @@ pub extern "C" fn init(ctx: u32) {
         out: Vec::new(),
     };
 
-    let (x, xn, q, k, v, att, g) = (buf(d * 4), buf(d * 4), buf(nh * hd * 4), buf(kvd * 4), buf(kvd * 4), buf(nh * hd * 4), buf(f * 4));
+    let qkv_rows = nh * hd + 2 * kvd;
+    let (x, xn, qkv, att, g) = (buf(d * 4), buf(d * 4), buf(qkv_rows * 4), buf(nh * hd * 4), buf(f * 4));
     let embed = w(embed_name);
     let p = r.params;
 
     let dims = format!("const D = {d}u; const D2 = {}u; const EPS = {eps:?};", d / 2);
-    let k_rope = r.kernel(
-        include_str!("wgsl/rope.wgsl"),
-        &format!("const NH = {nh}u; const NKV = {nkv}u; const HD = {hd}u; const HALF = {half}u; const KVD = {kvd}u;"),
-    );
-    let k_attn = r.kernel(
-        include_str!("wgsl/attn.wgsl"),
-        &format!("const CTX = {ctx}u; const HD = {hd}u; const KVD = {kvd}u; const GRP = {}u; const SCALE = {:?};", nh / nkv, 1.0 / (hd as f32).sqrt()),
+    assert!(hd <= 256 && hd % 4 == 0, "head_dim {hd}: attn wants a multiple of 4, at most 256");
+    let attn_head = format!(
+        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const GRP = {}u; const SCALE = {:?};",
+        nh / nkv,
+        1.0 / (hd as f32).sqrt()
     );
     let norm = |r: &mut Rt, nw: W, src: u32, dst: u32| {
         let k = r.kernel(include_str!("wgsl/rmsnorm.wgsl"), &format!("{dims}\n{}", nw.ty));
         r.op(k, &[src, nw.buf, dst], 1, 1);
     };
-    let headnorm = |r: &mut Rt, nw: W, xb: u32, heads: u32| {
-        let k = r.kernel(include_str!("wgsl/headnorm.wgsl"), &format!("const HD = {hd}u; const EPS = {eps:?};\n{}", nw.ty));
-        r.op(k, &[xb, nw.buf], heads, 1);
-    };
 
     let k_embed = r.kernel(include_str!("wgsl/embed.wgsl"), &format!("{dims}\n{}", embed.ty));
     r.op(k_embed, &[p, embed.buf, x], (d / 2).div_ceil(64), 1);
     for l in 0..layers {
-        let lw = |s: &str| w(&format!("model.layers.{l}.{s}.weight"));
-        let lb = |s: &str| get(&format!("model.layers.{l}.{s}.bias"));
+        let name = |s: &str| format!("model.layers.{l}.{s}");
+        let lw = |s: &str| w(&name(&format!("{s}.weight")));
+        let lb = |s: &str| get(&name(&format!("{s}.bias")));
         let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
-        let n_in = Some((lw("input_layernorm"), eps));
-        r.matvec(lw("self_attn.q_proj"), None, lb("self_attn.q_proj"), n_in, x, q, nh * hd, d, false);
-        r.matvec(lw("self_attn.k_proj"), None, lb("self_attn.k_proj"), n_in, x, k, kvd, d, false);
-        r.matvec(lw("self_attn.v_proj"), None, lb("self_attn.v_proj"), n_in, x, v, kvd, d, false);
-        if let Some(qn) = get(&format!("model.layers.{l}.self_attn.q_norm.weight")) {
-            headnorm(&mut r, qn, q, nh);
-            headnorm(&mut r, lw("self_attn.k_norm"), k, nkv);
-        }
-        r.op(k_rope, &[p, rope_tab, q, k, v, kc, vc], ((nh + nkv) * half).div_ceil(64), 1);
-        r.op(k_attn, &[p, q, kc, vc, att], nh, 1);
+        let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
+        let qkv_w = cat(&proj("weight")).expect("missing q/k/v weights");
+        r.matvec(qkv_w, None, cat(&proj("bias")), Some((lw("input_layernorm"), eps)), x, qkv, qkv_rows, d, false);
+        let mut bufs = vec![p, rope_tab, qkv, kc, vc, att];
+        let pre = match get(&name("self_attn.q_norm.weight")) {
+            Some(qn) => {
+                let kn = lw("self_attn.k_norm");
+                bufs.extend([qn.buf, kn.buf]);
+                format!(
+                    "const QKNORM = true; const EPS = {eps:?};\n{}\n@group(0) @binding(6) var<storage, read> QN: array<WT>;\n@group(0) @binding(7) var<storage, read> KN: array<WT>;\n\
+                     fn nq(i: u32) -> f32 {{ let w = unpack(QN[i / 2u]); return select(w.x, w.y, (i & 1u) == 1u); }}\n\
+                     fn nk(i: u32) -> f32 {{ let w = unpack(KN[i / 2u]); return select(w.x, w.y, (i & 1u) == 1u); }}",
+                    qn.ty
+                )
+            }
+            None => "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }".into(),
+        };
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head}\n{pre}"));
+        r.op(k_attn, &bufs, nh, 1);
         r.matvec(lw("self_attn.o_proj"), None, lb("self_attn.o_proj"), None, att, x, d, nh * hd, true);
         let n_post = Some((lw("post_attention_layernorm"), eps));
         r.matvec(lw("mlp.gate_proj"), Some(lw("mlp.up_proj")), None, n_post, x, g, f, d, false);
