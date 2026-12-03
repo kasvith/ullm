@@ -11,7 +11,7 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 /** configs + chat template: what a frontend needs to build prompts */
 export type Meta = { chat_template?: string } & Record<string, any>;
 export type BootOptions = {
-  /** URL of unllm.wasm */
+  /** URL of ullm.wasm */
   wasm?: string;
   /** HF repo id ("Qwen/Qwen3-0.6B") or a base URL/path ending in the repo's files */
   model?: string;
@@ -39,10 +39,10 @@ type Exports = {
 };
 type Upload = { b: number; off: number; n: number; dst: number };
 type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number };
-type SnapHead = { unllm: 1; meta: Meta; app: unknown; mem: number; bufs: number[]; kernels: string[]; binds: [number, number[]][]; parts: number[] };
+type SnapHead = { ullm: 1; meta: Meta; app: unknown; mem: number; bufs: number[]; kernels: string[]; binds: [number, number[]][]; parts: number[] };
 type Bind = [GPUComputePipeline, GPUBindGroup, number, number[]]; // pipeline, group, kernel handle, buffer handles
 
-export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://huggingface.co", ctx = 2048, onProgress = () => {}, snap }: BootOptions) {
+export async function boot({ wasm = "/ullm.wasm", model = "", hf = "https://huggingface.co", ctx = 2048, onProgress = () => {}, snap }: BootOptions) {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw new Error("WebGPU not available");
   const L = adapter.limits;
@@ -207,7 +207,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
       put(context);
       const todo = ex.prompt();
       if (todo < 0) throw new Error("context empty or longer than ctx");
-      console.debug(`unllm: prefill ${todo} new tokens`);
+      console.debug(`ullm: prefill ${todo} new tokens`);
     }
     const d = new TextDecoder();
     for (let i = 0; i < max; i++) {
@@ -233,7 +233,7 @@ export async function boot({ wasm = "/unllm.wasm", model = "", hf = "https://hug
     await pending;
     const parts = [new Blob([wasmBytes]), new Blob([trim(new Uint8Array(mem.buffer))])];
     for (const b of bufs) parts.push(await readBuf(b));
-    const head: SnapHead = { unllm: 1, meta, app, mem: mem.buffer.byteLength, bufs: bufs.map((b) => b.size), kernels: codes, binds: binds.map((b) => [b[2], b[3]]), parts: parts.map((p) => p.size) };
+    const head: SnapHead = { ullm: 1, meta, app, mem: mem.buffer.byteLength, bufs: bufs.map((b) => b.size), kernels: codes, binds: binds.map((b) => [b[2], b[3]]), parts: parts.map((p) => p.size) };
     const h = enc.encode(JSON.stringify(head)), n = new DataView(new ArrayBuffer(8));
     n.setBigUint64(0, BigInt(h.length), true);
     return new Blob([n, h, ...parts]);
@@ -325,7 +325,7 @@ async function unpack(blob: Blob) {
     let at = 8 + n;
     S = { ...head, parts: head.parts.map((len) => blob.slice(at, (at += len))) };
   } catch {}
-  if (S?.unllm !== 1) throw new Error("not an unllm snapshot");
+  if (S?.ullm !== 1) throw new Error("not an ullm snapshot");
   return S;
 }
 

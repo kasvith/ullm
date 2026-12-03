@@ -1,7 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
-/* unllm palette: cool paper and ink; the one color is the highlighter marking tokens (and the weights meter) */
+/* ullm palette: cool paper and ink; the one color is the highlighter marking tokens (and the weights meter) */
 :root {
   --radius: 0.5rem;
   --background: #f5f6f7;

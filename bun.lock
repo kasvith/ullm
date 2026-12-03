@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "unllm",
+      "name": "ullm",
       "dependencies": {
         "@huggingface/jinja": "^0.5.13",
         "class-variance-authority": "^0.7.1",

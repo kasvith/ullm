@@ -1,4 +1,4 @@
-// An unllm runtime in a worker, driven by messages:
+// A ullm runtime in a worker, driven by messages:
 //   ["boot", opts]               -> ["ready", meta]       opts as host.ts boot(), e.g. { snap: blob } to resume
 //   ["generate", context, opts]  -> ["text", s]... ["done", ids]
 //   ["snapshot", app]            -> ["snapshot", blob]

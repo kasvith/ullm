@@ -106,7 +106,7 @@ export function App() {
     setBusy(true);
     setStatus({ text: "Saving…" });
     const blob = await llm.snapshot({ model, messages: plain(turns) });
-    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `${repoName(model)}.unllm` });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `${repoName(model)}.ullm` });
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60e3); // the download reads it after click() returns
     setStatus({ text: `Saved ${mb(blob.size)} MB` });
@@ -119,11 +119,11 @@ export function App() {
   return (
     <main className="mx-auto flex h-dvh max-w-[720px] flex-col px-5 max-sm:px-3">
       <header className="relative flex items-center gap-2.5 border-b py-3">
-        <h1 className="mr-1 font-bold max-sm:hidden">unllm</h1>
+        <h1 className="mr-1 font-bold max-sm:hidden">ullm</h1>
         <ModelPicker model={model} />
         <Button variant="outline" size="sm" title="Save the model, its memory and this conversation to one file" disabled={busy || !llm} onClick={save}>Save</Button>
-        <Button variant="outline" size="sm" title="Open a saved .unllm file" disabled={busy && !failed} onClick={() => file.current?.click()}>Resume</Button>
-        <input ref={file} type="file" accept=".unllm" hidden onChange={(e) => {
+        <Button variant="outline" size="sm" title="Open a saved .ullm file" disabled={busy && !failed} onClick={() => file.current?.click()}>Resume</Button>
+        <input ref={file} type="file" accept=".ullm" hidden onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) start(f).then(() => (e.target.value = ""));
         }} />

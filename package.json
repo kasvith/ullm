@@ -1,5 +1,5 @@
 {
-  "name": "unllm",
+  "name": "ullm",
   "private": true,
   "scripts": {
     "dev": "bun --bun vite",

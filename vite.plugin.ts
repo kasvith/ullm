@@ -1,10 +1,10 @@
-// unllm's dev endpoints, served next to Vite's own:
-//  /unllm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
+// ullm's dev endpoints, served next to Vite's own:
+//  /ullm.wasm        rebuilds the runtime (runtime/) first; cargo no-ops when nothing changed
 //  /hf/<org>/<repo>/resolve/main/<file>   HF mirror: served from models/hf/, fetched + saved on first use
 //  /hf/downloaded.json   repos the mirror has all the weights of (the model picker lists them first)
 //  /check/refs.json   the reference files the check page compares against
 //  /check             -> /check/ (the check page)
-// `vite build` emits unllm.wasm next to the pages.
+// `vite build` emits ullm.wasm next to the pages.
 import { spawnSync } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -16,7 +16,7 @@ import { pipeline } from "node:stream/promises";
 import type { Plugin } from "vite";
 
 const root = import.meta.dirname;
-const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/unllm.wasm`;
+const wasm = `${root}/runtime/target/wasm32-unknown-unknown/release/ullm.wasm`;
 
 // null when the build succeeded, else cargo's errors
 function cargo() {
@@ -68,9 +68,9 @@ async function downloaded() {
   return repos;
 }
 
-export function unllm(): Plugin {
+export function ullm(): Plugin {
   return {
-    name: "unllm",
+    name: "ullm",
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const url = new URL(req.url!, "http://localhost"), path = url.pathname;
@@ -79,7 +79,7 @@ export function unllm(): Plugin {
           if (path === "/check/refs.json") return send(res, 200, JSON.stringify((await readdir(`${root}/check/refs`)).filter((f) => f.endsWith(".json"))), "application/json");
           if (path === "/hf/downloaded.json") return send(res, 200, JSON.stringify(await downloaded()), "application/json");
           if (path.startsWith("/hf/")) return await hf(path, res);
-          if (path === "/unllm.wasm") {
+          if (path === "/ullm.wasm") {
             const err = cargo();
             return err ? (console.error(err), send(res, 500, err)) : await file(res, wasm, "application/wasm");
           }
@@ -92,7 +92,7 @@ export function unllm(): Plugin {
     async generateBundle() {
       const err = cargo();
       if (err) this.error(err);
-      this.emitFile({ type: "asset", fileName: "unllm.wasm", source: await readFile(wasm) });
+      this.emitFile({ type: "asset", fileName: "ullm.wasm", source: await readFile(wasm) });
     },
   };
 }

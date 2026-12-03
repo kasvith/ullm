@@ -1,4 +1,4 @@
-# unllm
+# ullm
 
 LLM inference in the browser: a Rust runtime compiled to WebAssembly that drives WebGPU directly.
 The JavaScript host is a thin syscall layer (files, GPU buffers and kernels, regex); the model code,
@@ -13,7 +13,7 @@ another tab or worker.
 - `host/` — TypeScript host: `host.ts` (WebGPU + wasm glue, snapshots), `chat.ts` (chat templates), `worker.ts`
 - `app/` — chat UI: React (with React Compiler), Tailwind, shadcn/ui
 - `check/` — correctness page: runtime vs Hugging Face transformers (`ref.py` writes `refs/`)
-- `vite.config.ts`, `vite.plugin.ts` — dev server: HF mirror (`/hf`, cached in `models/`), wasm build (`/unllm.wasm`)
+- `vite.config.ts`, `vite.plugin.ts` — dev server: HF mirror (`/hf`, cached in `models/`), wasm build (`/ullm.wasm`)
 
 ## Develop
 

@@ -1,4 +1,4 @@
-// unllm: LLM inference runtime in wasm. The host (host.js) is a dumb syscall layer:
+// ullm: LLM inference runtime in wasm. The host (host/host.ts) is a dumb syscall layer:
 // named files in, GPU buffers/kernels/dispatches out, plus its RegExp engine for tokenizer splits.
 // Everything model-specific lives here.
 mod json;
@@ -375,7 +375,7 @@ pub extern "C" fn init(ctx: u32) {
     r.op(k_argmax, &[r.logits_buf, r.best_buf], 1, 1);
 
     log(&format!(
-        "unllm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} | {} kernels, {} dispatches/token",
+        "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} | {} kernels, {} dispatches/token",
         r.kernels.len(),
         r.prog.len()
     ));
