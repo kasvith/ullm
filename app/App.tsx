@@ -1,7 +1,9 @@
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ArrowUp,
+  Check,
   Command,
+  Copy,
   CornerDownLeft,
   Download,
   Ellipsis,
@@ -450,7 +452,12 @@ export function App() {
                     <Suspense fallback={<p className={REPLY}>{m.content}</p>}>
                       <Markdown text={m.content} live={m.live} className={REPLY} />
                     </Suspense>
-                    {m.note && <p className="mt-2 text-[11px] text-muted-foreground">{m.note}</p>}
+                    {!m.live && (
+                      <p className="mt-2 flex gap-3 text-[11px] text-muted-foreground">
+                        {m.note}
+                        <CopyReply text={m.content} />
+                      </p>
+                    )}
                   </Fragment>
                 ),
               )
@@ -724,6 +731,28 @@ function Settings({
         </div>
       </PopoverContent>
     </Popover>
+  );
+}
+
+// a reply's markdown, as the model wrote it. Always shown (a phone has no hover); its padding reaches past the line,
+// a bigger target that takes no room
+function CopyReply({ text }: { text: string }) {
+  const [said, setSaid] = useState("");
+  const say = (s: string) => (setSaid(s), setTimeout(() => setSaid(""), 1500));
+  return (
+    <button
+      type="button"
+      className="-mx-1.5 -my-2 inline-flex items-center gap-1 rounded-md px-1.5 py-2 hover:text-foreground"
+      onClick={() =>
+        navigator.clipboard.writeText(text).then(
+          () => say("Copied"),
+          () => say("Couldn't copy"),
+        )
+      }
+    >
+      {said === "Copied" ? <Check className="size-3" /> : <Copy className="size-3" />}
+      {said || "Copy"}
+    </button>
   );
 }
 
