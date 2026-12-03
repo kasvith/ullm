@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal } from "lucide-react";
+import { ArrowUp, Command, CornerDownLeft, Ellipsis, Globe, SlidersHorizontal, Square } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,7 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
   return ok(v) ? v : d;
 };
 const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+const KBD = "h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70"; // on the light Send button
 const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
@@ -73,9 +74,10 @@ export function App() {
   const [draft, setDraft] = useState("");
   const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, 0));
   const [max, setMax] = useState(() => stored("ullm.max", (v) => LENGTHS.includes(v), 256));
-  const log = useRef<HTMLDivElement>(null),
+  const log = useRef<HTMLElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
-    file = useRef<HTMLInputElement>(null);
+    file = useRef<HTMLInputElement>(null),
+    stop = useRef(false); // Stop (or Esc) while a reply is written: it ends after the token in flight
 
   // Prompt = the model's own chat template over the whole conversation; the runtime reuses KV for the shared prefix.
   const template = useMemo(() => llm && chatTemplate(llm.meta), [llm]);
@@ -128,6 +130,15 @@ export function App() {
   }
   // oxlint-disable-next-line react-hooks/exhaustive-deps, react/set-state-in-effect, react/exhaustive-effect-dependencies -- load once, on mount
   useEffect(() => void start(), []);
+  const writing = reply != null;
+  useEffect(() => {
+    if (!writing) return;
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") stop.current = true;
+    };
+    addEventListener("keydown", esc);
+    return () => removeEventListener("keydown", esc);
+  }, [writing]);
   // the picker and the weights buttons change the URL; so do back and forward. Mid-load or mid-reply there's no
   // stopping the GPU, so then the page reloads instead
   useEffect(() => {
@@ -165,6 +176,7 @@ export function App() {
     setBusy(true);
     setTurns(convo);
     setReply([]);
+    stop.current = false;
     const tokens: string[] = [];
     let t = 0,
       n = 0; // rate counts decode only, from the first token
@@ -175,6 +187,11 @@ export function App() {
         if (!n++) t = performance.now();
         else setRate((n - 1) / ((performance.now() - t) / 1e3));
         setStatus({ text: `${n} tokens` });
+        // leaving the loop ends the generator where it waits; the next reply's prefill re-syncs the KV to the text kept
+        if (stop.current) {
+          setStatus({ text: `Stopped after ${n} tokens` });
+          break;
+        }
       }
       setTurns([...convo, { role: "assistant", content: tokens.join(""), tokens }]);
     } catch (err) {
@@ -331,8 +348,13 @@ export function App() {
         </div>
       </aside>
 
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex h-16 flex-none items-center justify-end gap-2 border-b px-6 narrow:hidden">
+      {/* one scroller for the whole column, so its scrollbar runs full height: Save / Resume stick to its top and the
+          composer to its bottom, each over a fade, and the conversation passes under them */}
+      <main
+        ref={log}
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
+      >
+        <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
           {actions}
           <input
             ref={file}
@@ -347,38 +369,35 @@ export function App() {
         </div>
 
         <div
-          ref={log}
           aria-live="polite"
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
+          className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
         >
-          <div className="mx-auto max-w-[680px] px-8 pt-6 pb-10 narrow:px-4 narrow:pt-2 narrow:pb-6">
-            {shown.length ? (
-              shown.map((m, i) =>
-                m.role === "user" ? (
-                  <p
-                    key={i}
-                    className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
-                  >
-                    {m.content}
-                  </p>
-                ) : (
-                  // a reply streams in with every other token marked, then settles into plain text
-                  <div
-                    key={i}
-                    className={cn(
-                      "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
-                      m.live &&
-                        "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
-                    )}
-                  >
-                    {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
-                  </div>
-                ),
-              )
-            ) : (
-              <Note model={model} failed={failed} />
-            )}
-          </div>
+          {shown.length ? (
+            shown.map((m, i) =>
+              m.role === "user" ? (
+                <p
+                  key={i}
+                  className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
+                >
+                  {m.content}
+                </p>
+              ) : (
+                // a reply streams in with every other token marked, then settles into plain text
+                <div
+                  key={i}
+                  className={cn(
+                    "max-w-[62ch] font-serif text-lg leading-[1.65] whitespace-pre-wrap [&>span]:rounded-[2px] [&>span]:transition-colors [&>span]:duration-1000",
+                    m.live &&
+                      "after:animate-blink after:text-muted-foreground after:content-['▍'] [&>span]:transition-none [&>span:nth-child(even)]:bg-mark",
+                  )}
+                >
+                  {m.tokens ? m.tokens.map((s, j) => <span key={j}>{s}</span>) : m.content}
+                </div>
+              ),
+            )
+          ) : (
+            <Note model={model} failed={failed} />
+          )}
         </div>
 
         {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
@@ -393,9 +412,9 @@ export function App() {
               e.currentTarget.requestSubmit();
             }
           }}
-          className="mx-auto w-full max-w-[680px] flex-none px-8 pb-7 narrow:px-2 narrow:pt-1 narrow:pb-[max(0.5rem,var(--safe-b))]"
+          className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
         >
-          <div className="rounded-[14px] border bg-card shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
+          <div className="rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
             <textarea
               ref={input}
               rows={1}
@@ -404,36 +423,57 @@ export function App() {
               aria-label="Message"
               disabled={busy}
               value={draft}
-              className="block max-h-48 min-h-[calc(3lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+              className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
               onChange={(e) => {
                 setDraft(e.target.value);
-                // it grows with what's typed, up to its max-height
+                // it grows with what's typed, up to its max-height; a log at its end stays there
+                const l = log.current!,
+                  end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
                 e.target.style.height = "auto";
                 e.target.style.height = `${e.target.scrollHeight}px`;
+                if (end) l.scrollTop = l.scrollHeight;
               }}
             />
             <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
               <Settings temp={temp} max={max} setTemp={setTemp} setMax={setMax} />
               <output
                 className={cn(
-                  "ml-auto min-w-[11ch] text-right tabular-nums narrow:hidden",
+                  "ml-auto min-w-[11ch] text-right whitespace-nowrap tabular-nums narrow:hidden",
                   status.bad && "text-destructive",
                 )}
               >
                 {status.text}
               </output>
               <Button
-                type="submit"
-                disabled={busy}
-                aria-keyshortcuts="Meta+Enter Control+Enter"
-                className="h-11 gap-3 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
+                // while a reply is written, Send is Stop (same size, so nothing moves)
+                type={writing ? "button" : "submit"}
+                onClick={writing ? () => (stop.current = true) : undefined}
+                disabled={busy && !writing}
+                aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
+                className="h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
               >
-                <span className="narrow:sr-only">Send</span>
-                <ArrowUp className="hidden size-5 narrow:block" />
-                <Kbd className="h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70 narrow:hidden">
-                  {MAC ? <Command className="size-3.5" /> : "Ctrl"}
-                  <CornerDownLeft className="size-3.5" />
-                </Kbd>
+                {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
+                <span className="grid narrow:hidden">
+                  <span
+                    className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", writing && "invisible")}
+                  >
+                    Send
+                    <Kbd className={KBD}>
+                      {MAC ? <Command className="size-3.5" /> : "Ctrl"}
+                      <CornerDownLeft className="size-3.5" />
+                    </Kbd>
+                  </span>
+                  <span
+                    className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", !writing && "invisible")}
+                  >
+                    Stop
+                    <Kbd className={KBD}>Esc</Kbd>
+                  </span>
+                </span>
+                <span className="hidden narrow:contents">
+                  <span className="sr-only">{writing ? "Stop" : "Send"}</span>
+                  {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
+                </span>
               </Button>
             </div>
           </div>

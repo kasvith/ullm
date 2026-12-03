@@ -72,6 +72,22 @@
 /* the visible viewport, kept by main.tsx (iOS shrinks only the visual viewport when the keyboard opens) */
 :root { --vvh: 100dvh; --vvt: 0px; --safe-b: env(safe-area-inset-bottom); }
 
+/* scrollbars: a rounded thumb on no track, inset from the edge, brighter under the pointer (Firefox: thin, same color;
+   Chrome ignores the ::-webkit- styles wherever scrollbar-width or -color is set, so those stay Firefox's) */
+@supports selector(::-webkit-scrollbar) {
+  ::-webkit-scrollbar { width: 11px; height: 11px; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 9999px;
+    background: color-mix(in oklab, var(--muted-foreground) 32%, transparent) padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in oklab, var(--muted-foreground) 60%, transparent); }
+}
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--muted-foreground) 40%, transparent) transparent; }
+}
+
 @layer base {
   html, body { overscroll-behavior: none; }
   * { @apply border-border; }
