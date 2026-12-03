@@ -68,6 +68,7 @@ type SnapHead = {
   model: string;
   ctx: number;
   quant: number;
+  kv?: "f16"; // the KV rows' type; none: f32 (before f16)
   app: unknown;
   context: number[];
   parts: number[];
@@ -344,6 +345,7 @@ export async function boot({
       model,
       ctx,
       quant,
+      kv: "f16",
       app,
       context: words(ex.save()),
       parts: parts.map((p) => p.size),
@@ -374,8 +376,8 @@ export async function boot({
   }
 
   // Dev tool: GPU time of one token, and what each kernel costs in it (the token re-timed without that kernel's
-  // dispatches). Replays the last token's dispatches, which scribbles over activations and that token's KV row:
-  // the context is reset afterwards.
+  // dispatches; alone: just them). Replays the last token's dispatches, which scribbles over activations and that
+  // token's KV row: the context is reset afterwards.
   async function profile(reps = 20) {
     if (!lastRun) throw new Error("generate a token first");
     const prog = Array.from(
@@ -410,8 +412,14 @@ export async function boot({
       labels = prog.map(label);
     const costs = [];
     for (const l of new Set(labels)) {
-      const without = await time(prog.filter((_, i) => labels[i] !== l));
-      costs.push({ kernel: l, count: labels.filter((x) => x === l).length, ms_per_token: r2(all - without) });
+      const without = await time(prog.filter((_, i) => labels[i] !== l)),
+        alone = await time(prog.filter((_, i) => labels[i] === l));
+      costs.push({
+        kernel: l,
+        count: labels.filter((x) => x === l).length,
+        ms_per_token: r2(all - without),
+        alone: r2(alone),
+      });
     }
     ex.reset();
     return {
@@ -426,13 +434,16 @@ export async function boot({
   for await (const _ of generate("Hello, world", { max: 2 }));
   ex.reset();
 
-  // Resume: the snapshot's context, and its KV rows (rows past them hold the warm-up's leftovers, never read)
+  // Resume: the snapshot's context, and its KV rows (rows past them hold the warm-up's leftovers, never read; f32
+  // rows, from snapshots older than the f16 cache, go in as f16)
   if (S) {
     const c = new Uint8Array(Uint32Array.from(S.context).buffer);
     u8(ex.inbuf(c.length), c.length).set(c);
     if (ex.load() < 0) throw new Error("snapshot: its context is longer than this runtime's");
-    for (const [i, [b]] of kv().entries())
-      device.queue.writeBuffer(bufs[b]!, 0, new Uint8Array(await S.parts[i]!.arrayBuffer()));
+    for (const [i, [b]] of kv().entries()) {
+      const rows = await S.parts[i]!.arrayBuffer();
+      device.queue.writeBuffer(bufs[b]!, 0, S.kv ? rows : new Float16Array(new Float32Array(rows)));
+    }
     await device.queue.onSubmittedWorkDone();
   }
 

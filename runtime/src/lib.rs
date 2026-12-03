@@ -147,7 +147,7 @@ struct Rt {
     best: u32,
     sg: u32,      // subgroup size the GPU guarantees (0: no subgroups)
     act: &'static str, // the MLP's activation: WGSL body of fn act(a: f32) -> f32
-    kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f32
+    kv: Vec<u32>, // each layer's K and V cache: [ctx, kvd] f16
     kvd: usize,
     hist: Vec<u32>, // tokens of the context; KV is computed for hist[..pos]
     pos: usize,
@@ -517,11 +517,18 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
 
     let dims = format!("const D = {d}u; const D2 = {}u; const EPS = {eps:?};", d / 2);
     assert!(hd <= 256 && hd % 4 == 0, "head_dim {hd}: attn wants a multiple of 4, at most 256");
+    // the KV cache's vec4s: KV as stored, kv4 / kvw to and from vec4f
+    // f16 (half the memory and bandwidth of f32), packed in u32s: WGSL core, so no shader-f16 needed
+    let kv_wgsl = "alias KV = vec2u;\nfn kv4(w: KV) -> vec4f { return vec4f(unpack2x16float(w.x), unpack2x16float(w.y)); }\nfn kvw(v: vec4f) -> KV { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }";
     let attn_head = format!(
-        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkv_rows}u; const GRP = {}u; const SCALE = {:?};",
+        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkv_rows}u; const GRP = {}u; const SCALE = {:?};\n{kv_wgsl}",
         nh / nkv,
         1.0 / (hd as f32).sqrt()
     );
+    // decode attention: each head's positions in up to `splits` workgroups (attn.wgsl), then attnmerge
+    let splits = (256 / nh).clamp(2, 32);
+    let part = buf(nh * splits * (hd / 4 + 1) * 16);
+    let k_merge = r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; const S = {splits}u;"));
     // RMSNorm, or LayerNorm with bias nb, of x's one row (decode) or each row of a chunk (pre)
     let norm = |r: &mut Rt, nw: W, nb: Option<W>, src: u32, dst: u32, pre: bool| {
         let lnh = match nb {
@@ -544,7 +551,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
         let lm = |s: &str| mat(&name(&format!("{s}.weight")), bits);
         let lb = |s: &str| get(&name(&format!("{s}.bias")));
-        let (kc, vc) = (buf(ctx * kvd * 4), buf(ctx * kvd * 4));
+        let (kc, vc) = (buf(ctx * kvd * 2), buf(ctx * kvd * 2));
         r.kv.extend([kc, vc]);
         let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
         let (qkv_w, qkv_b) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0));
@@ -581,8 +588,10 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
             x
         };
         r.matvec(qkv_w, None, false, qkv_b, n_in, src, qkv, qkv_rows, d, false);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true;\n{}", qkn(6)));
-        r.op(k_attn, &[vec![p, rope_tab, qkv, kc, vc, att], qk_bufs.clone()].concat(), nh, 1);
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = true; const S = {splits}u;\n{}", qkn(6)));
+        let bg = r.bind(k_attn, &[vec![p, rope_tab, qkv, kc, vc, part], qk_bufs.clone()].concat());
+        r.prog.push([bg, nh, 1, splits]);
+        r.op(k_merge, &[part, att], nh, 1);
         if !ln {
             r.matvec(o_w, None, false, o_b, None, att, x, d, nh * hd, true);
         }
@@ -602,7 +611,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32) {
         r.matmul(qkv_w, None, false, qkv_b, n_in, src, qkvs, qkv_rows, d, false);
         let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{}", qkn(5)));
         r.op_pre(k_prep, &[vec![p, rope_tab, qkvs, kc, vc], qk_bufs].concat(), nh + nkv, c);
-        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false;\n{no_qkn}")); // qkprep did the norms
+        let k_attn = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} const PREP = false; const S = 1u;\n{no_qkn}")); // qkprep did the norms
         r.op_pre(k_attn, &[p, rope_tab, qkvs, kc, vc, atts], nh, c);
         if !ln {
             r.matmul(o_w, None, false, o_b, None, atts, xs, d, nh * hd, true);
@@ -691,7 +700,7 @@ fn context(ids: Vec<u32>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn state() -> i32 {
     let r = rt();
-    let n = (r.pos * r.kvd * 4) as u32;
+    let n = (r.pos * r.kvd * 2) as u32;
     r.out = r.kv.iter().flat_map(|&b| [b, n]).flat_map(u32::to_le_bytes).collect();
     r.kv.len() as i32
 }
