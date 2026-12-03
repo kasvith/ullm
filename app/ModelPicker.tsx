@@ -7,7 +7,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
 // a causal LM, not gated (the /hf mirror has no token), plain float safetensors. Searches also list the rest, with why.
-const TYPES = ["llama", "mistral", "qwen2", "qwen3"];
+const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const MAX_GB = 8; // on the GPU: ponytail, what a browser tab can hold today
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes per file byte, for 16-bit files

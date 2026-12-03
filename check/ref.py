@@ -29,7 +29,9 @@ when a ferry runs from the harbor twice each morning and returns in the late aft
 d = sys.argv[1].rstrip("/")
 tok = AutoTokenizer.from_pretrained(d)
 msgs = [{"role": "user", "content": "Explain in three sentences why the sky is blue."}]
-prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+# base models (no chat template): the messages as plain text to continue, as the app does
+chat = lambda ms: tok.apply_chat_template(ms, add_generation_prompt=True, tokenize=False) if tok.chat_template else "".join(m["content"] for m in ms)
+prompt = chat(msgs)
 ids = tok(prompt, add_special_tokens=False).input_ids
 res = {"messages": msgs, "prompt": prompt, "prompt_ids": ids, "toks": [[s, tok(s, add_special_tokens=False).input_ids] for s in CASES]}
 
@@ -39,7 +41,7 @@ if os.path.exists(f"{d}/model.safetensors") or os.path.exists(f"{d}/model.safete
     res["gen_ids"] = g.tolist()
     res["text"] = tok.decode(g, skip_special_tokens=True)
     lm = [{"role": "user", "content": LONG + "\n\nSummarize the passage above in two sentences."}]
-    lp = tok.apply_chat_template(lm, add_generation_prompt=True, tokenize=False)
+    lp = chat(lm)
     li = tok(lp, add_special_tokens=False).input_ids
     lg = m.generate(torch.tensor([li]), max_new_tokens=16, do_sample=False, repetition_penalty=1.0)[0, len(li):]
     res["long"] = {"prompt": lp, "prompt_ids": li, "gen_ids": lg.tolist(), "text": tok.decode(lg, skip_special_tokens=True)}

@@ -1,4 +1,5 @@
-// matvec: y[r] (+)= W[r,:] . x + bias(r), or with GLU: y[r] = act(W[r,:] . x) * (U[r,:] . x)
+// matvec: y[r] (+)= W[r,:] . x + bias(r), or with GLU: y[r] = act(W[r,:] . x) * (U[r,:] . x). Not adding:
+// y[r] = act(W[r,:] . x + bias(r)) (act: the identity unless asked for)
 // NORM: x RMS-normalized first (x * rsqrt(mean(x^2) + EPS) * nw). The lanes of a row read all of x once anyway,
 // so they sum its squares on the way and the scale lands on the reduced dot product: no extra pass, no extra barrier.
 // LPR lanes per row, each thread R rows: the slice of x a lane loads (and normalizes) serves R rows' weights, which
@@ -45,6 +46,6 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     var ss = 0.0;
     for (var g = (t - lane) / SEG; g < (t - lane + LPR) / SEG; g++) { v += red[g][lane]; ss += rsq[g]; }
     v *= select(1.0, inverseSqrt(ss / f32(COLS) + EPS), NORM);
-    if (GLU) { y[r] = act(v.x) * v.y; } else if (ADD) { y[r] += v.x + bias(r); } else { y[r] = v.x + bias(r); }
+    if (GLU) { y[r] = act(v.x) * v.y; } else if (ADD) { y[r] += v.x + bias(r); } else { y[r] = act(v.x + bias(r)); }
   }
 }

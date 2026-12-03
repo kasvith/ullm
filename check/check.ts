@@ -72,7 +72,7 @@ async function check(id: string): Promise<Result> {
       .filter(([s, ids]) => !same(llm.tokenize(s), ids))
       .map(([s, ids]) => ({ s, got: llm.tokenize(s), want: ids }));
     res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
-    const rendered = chatTemplate(llm.meta)?.(ref.messages);
+    const rendered = chatTemplate(llm.meta)?.(ref.messages) ?? ref.messages.map((m) => m.content).join(""); // base model: plain text
     res.template_ok = rendered === ref.prompt;
     if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
     if (ref.text != null) {

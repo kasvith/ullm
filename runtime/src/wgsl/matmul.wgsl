@@ -1,5 +1,5 @@
 // matmul: prefill's matvec, for the n = p[1] tokens of a chunk at once: weights are read once per 32 tokens.
-// Y[b, r] (+)= W[r,:] . X[b,:] + bias(r); GLU: Y[b, r] = act(W[r,:] . X[b,:]) * (U[r,:] . X[b,:]);
+// Y[b, r] (+)= act(W[r,:] . X[b,:] + bias(r)); GLU: Y[b, r] = act(W[r,:] . X[b,:]) * (U[r,:] . X[b,:]);
 // NORM: each X row RMS-normalized first (x * rsqrt(mean(x^2) + EPS) * nw; the scale lands on the sums at the end).
 // Workgroup tile: 64 rows x 32 tokens, K in steps of 32 through workgroup memory; each thread 4 rows x 2 tokens.
 // (Tried: 64x64 tiles with 4x4 per thread, K steps of 32 or 16: 20-35% slower on M1 Pro, fewer workgroups.)
@@ -87,7 +87,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let r = r0 + 4u * ry + i;
       if (b >= n || r >= ROWS) { continue; }
       let v = acc[bt][i] * rs[bt];
-      var y = v + bias(r);
+      var y = act(v + bias(r));
       if (GLU) { y = act(v) * accu[bt][i] * rs[bt]; }
       if (ADD) { Y[b * ROWS + r] += y; } else { Y[b * ROWS + r] = y; }
     }
