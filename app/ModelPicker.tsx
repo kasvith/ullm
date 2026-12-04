@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { cachedModels } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Storage } from "./Storage.tsx";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
@@ -18,13 +18,33 @@ const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes p
 const pre = (c: Config) =>
   ["awq", "gptq"].includes(c.quantization_config?.quant_method ?? "") && c.quantization_config?.bits === 4;
 
-type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean }; // at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16
+// at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16; info: what Hugging Face says of it
+type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean; info?: string[] };
 type Config = {
   model_type?: string;
   architectures?: string[];
   quantization_config?: { quant_method?: string; bits?: number };
 };
-type HfModel = { id: string; gated?: unknown; config?: Config; safetensors?: { parameters?: Record<string, number> } };
+type HfModel = {
+  id: string;
+  gated?: unknown;
+  config?: Config;
+  safetensors?: { parameters?: Record<string, number> };
+  createdAt?: string;
+  downloads?: number;
+  likes?: number;
+  cardData?: { license?: string };
+};
+const compact = new Intl.NumberFormat("en", { notation: "compact" });
+// a repo's line under its name: parameters, when it was published, downloads (last 30 days), likes, license
+const about = (m: HfModel, params: number) =>
+  [
+    params && `${compact.format(params)} parameters`,
+    m.createdAt && `Released ${new Date(m.createdAt).toLocaleDateString("en", { month: "short", year: "numeric" })}`,
+    m.downloads != null && `${compact.format(m.downloads)} downloads`,
+    m.likes != null && `${compact.format(m.likes)} likes`,
+    m.cardData?.license,
+  ].filter((t): t is string => !!t);
 const found = new Map<string, Promise<Row[] | string>>(); // query -> rows, or an error message
 
 // why a repo can't load here, or ""
@@ -66,7 +86,9 @@ const downloaded = (): Promise<Row[]> =>
 async function catalog(q: string): Promise<Row[] | string> {
   const api =
     `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&limit=100` +
-    ["config", "safetensors", "gated"].map((f) => `&expand[]=${f}`).join("");
+    ["config", "safetensors", "gated", "createdAt", "downloads", "likes", "cardData"]
+      .map((f) => `&expand[]=${f}`)
+      .join("");
   try {
     const res = await fetch(api);
     if (!res.ok) throw res.status;
@@ -77,8 +99,10 @@ async function catalog(q: string): Promise<Row[] | string> {
         // (the API counts a packed 4-bit weight as an I32 parameter)
         const bytes = (t: string) =>
           pre(c) ? (t === "I32" ? 17 / 32 : (BYTES[t] ?? 1) * ON_GPU[8]!) : (BYTES[t] ?? 1);
-        const gb = p.reduce((a, [t, k]) => a + k * bytes(t), 0) / 1e9;
-        return { id: m.id, gb, why: reason(c, m.gated, p.find(([t]) => !BYTES[t])?.[0]), pre: pre(c) };
+        const gb = p.reduce((a, [t, k]) => a + k * bytes(t), 0) / 1e9,
+          params = p.reduce((a, [t, k]) => a + k * (pre(c) && t === "I32" ? 8 : 1), 0); // 8 weights per packed I32
+        const why = reason(c, m.gated, p.find(([t]) => !BYTES[t])?.[0]);
+        return { id: m.id, gb, why, pre: pre(c), info: about(m, params) };
       })
       .filter((r) => r.gb >= 0.05); // < 50 MB: random-weight test fixtures
     return rows.filter((m) => !m.why).concat(q ? rows.filter((m) => m.why) : []);
@@ -100,17 +124,26 @@ function Current({ on }: { on: boolean }) {
   return <span className="w-3.5 shrink-0">{on && <Check className="size-3.5 text-meter" />}</span>;
 }
 
-function RepoId({ id }: { id: string }) {
+function RepoId({ id, info }: { id: string; info?: string[] }) {
   const at = id.indexOf("/") + 1;
   return (
-    <span className="min-w-0 truncate">
-      <span className="text-muted-foreground">{id.slice(0, at)}</span>
-      {id.slice(at)}
+    <span className="flex min-w-0 flex-col gap-1">
+      <span className="truncate">
+        <span className="text-muted-foreground">{id.slice(0, at)}</span>
+        {id.slice(at)}
+      </span>
+      {!!info?.length && (
+        <span className="truncate text-[11px] text-muted-foreground *:not-last:mr-3">
+          {info.map((t) => (
+            <span key={t}>{t}</span>
+          ))}
+        </span>
+      )}
     </span>
   );
 }
 
-// The model, as a button that opens a searchable list; children go under the list (the weights, on a phone).
+// The model, as a button that opens a searchable list (a dialog, near the top: room for the list whatever the window); children go under the list (the weights, on a phone).
 // sub: a line under the name on phones, where the picker is the page's header; onClear: after Clear all (Storage)
 export function ModelPicker({
   model,
@@ -150,7 +183,7 @@ export function ModelPicker({
           setList({ local: mine, rows: [], note: r });
         } else
           setList({
-            local: mine,
+            local: mine.map((m) => ({ ...m, info: r.find((x) => x.id === m.id)?.info })), // what HF said, if it listed it
             rows: r.filter((m) => !ids.has(m.id)),
             note: r.length || mine.length ? "" : `No text model with safetensors weights matches "${query}".`,
           });
@@ -169,14 +202,10 @@ export function ModelPicker({
 
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogTrigger asChild>
           <Button
             variant="outline"
-            // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a button that opens a searchable list (ARIA combobox)
-            role="combobox"
-            aria-expanded={open}
-            aria-controls="model-list"
             aria-label={model ? `Model: ${model}` : "Choose a model"}
             className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
           >
@@ -191,13 +220,13 @@ export function ModelPicker({
             </span>
             <ChevronsUpDown className="size-4.5 text-soft" />
           </Button>
-        </PopoverTrigger>
-        <PopoverContent
-          side="top"
-          align="start"
-          sideOffset={10}
-          className="w-[min(560px,calc(100vw-24px))] rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)]"
+        </DialogTrigger>
+        <DialogContent
+          showCloseButton={false}
+          aria-describedby={undefined}
+          className="top-[10vh] translate-y-0 gap-0 overflow-hidden rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)] sm:max-w-[700px]"
         >
+          <DialogTitle className="sr-only">Choose a model</DialogTitle>
           <Command shouldFilter={false}>
             <CommandInput
               className="narrow:text-base"
@@ -208,10 +237,7 @@ export function ModelPicker({
             <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
               Weight sizes at {quant ? `${quant}-bit` : "16-bit"}: the GPU memory a model needs.
             </p>
-            <CommandList
-              id="model-list"
-              className="max-h-[min(380px,calc(var(--radix-popover-content-available-height)-110px))]"
-            >
+            <CommandList className="max-h-[min(540px,calc(80vh-130px))]">
               {list.note && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{list.note}</p>}
               {asTyped && (
                 <CommandGroup>
@@ -229,10 +255,10 @@ export function ModelPicker({
                       value={r.id}
                       disabled={!!r.why}
                       onSelect={() => pick(r.id, r.pre)}
-                      className="h-11"
+                      className="min-h-11 py-2.5"
                     >
                       <Current on={r.id === model} />
-                      <RepoId id={r.id} />
+                      <RepoId id={r.id} info={r.info} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
                         {r.why || gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
                       </span>
@@ -243,9 +269,9 @@ export function ModelPicker({
               {runs.length > 0 && (
                 <CommandGroup heading="On Hugging Face">
                   {runs.map((r) => (
-                    <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id, r.pre)} className="h-11">
+                    <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id, r.pre)} className="min-h-11 py-2.5">
                       <Current on={r.id === model} />
-                      <RepoId id={r.id} />
+                      <RepoId id={r.id} info={r.info} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
                         {gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
                       </span>
@@ -256,9 +282,9 @@ export function ModelPicker({
               {wont.length > 0 && (
                 <CommandGroup heading="Can't load these yet">
                   {wont.map((r) => (
-                    <CommandItem key={r.id} value={r.id} disabled className="h-11">
+                    <CommandItem key={r.id} value={r.id} disabled className="min-h-11 py-2.5">
                       <Current on={false} />
-                      <RepoId id={r.id} />
+                      <RepoId id={r.id} info={r.info} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap">{r.why}</span>
                     </CommandItem>
                   ))}
@@ -274,8 +300,8 @@ export function ModelPicker({
             <HardDrive className="size-3.5" />
             Models in this browser
           </button>
-        </PopoverContent>
-      </Popover>
+        </DialogContent>
+      </Dialog>
       <Storage open={kept} onOpenChange={setKept} onChange={() => (local = undefined)} onClear={onClear} />
     </>
   );
