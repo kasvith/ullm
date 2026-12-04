@@ -86,7 +86,11 @@ async function downloaded() {
       repos.push({
         id: `${org}/${name}`,
         gb,
-        config: { model_type: config.model_type, architectures: config.architectures },
+        config: {
+          model_type: config.model_type,
+          architectures: config.architectures,
+          quantization_config: config.quantization_config,
+        },
       });
     }
   return repos;
