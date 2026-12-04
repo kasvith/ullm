@@ -1,4 +1,14 @@
-import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  Fragment,
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import {
   ArrowUp,
   Check,
@@ -12,12 +22,14 @@ import {
   SlidersHorizontal,
   Square,
   SquarePen,
+  X,
 } from "lucide-react";
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, NoWebGPU, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Sidebar, SidebarContent, SidebarHeader, SidebarProvider, useSidebar } from "@/components/ui/sidebar";
 import { Slider } from "@/components/ui/slider";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "cn";
@@ -49,9 +61,9 @@ const wanted = () => {
 // come out in pieces or as other words, even in English; scripts other than Latin mostly have no tokens left.
 const VOCAB = 32768;
 const VOCAB_NOTES: Record<number, string> = {
-  0: "Every token the model has: any language.",
+  0: "Every token the model has: any language. Changing it reloads the model.",
   [VOCAB]:
-    "Only its 32k commonest: up to a fifth faster with a large vocabulary (Qwen, Llama 3), but rarer words come out as others, even in English. Most other scripts break.",
+    "Only its 32k commonest: up to a fifth faster with a large vocabulary (Qwen, Llama 3), but rarer words come out as others, even in English. Most other scripts break. Changing it reloads the model.",
 };
 const QUANT_NOTES: Record<Quant, string> = {
   0: "The weights as published: the largest and slowest. Changing it reloads the model.",
@@ -337,275 +349,287 @@ export function App() {
         <FolderOpen />
         Resume
       </Button>
+      <Settings temp={temp} max={max} system={system} />
     </>
   );
 
   return (
-    <div className="relative flex h-dvh narrow:fixed narrow:inset-x-0 narrow:top-(--vvt) narrow:h-(--vvh) narrow:flex-col narrow:px-[env(safe-area-inset-left)]">
-      {/* the model, as an object: its weights on the GPU, what it is, how it's stored */}
-      <aside
-        aria-label="Model"
-        className="die relative flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:w-auto narrow:border-r-0 narrow:border-b narrow:pt-[env(safe-area-inset-top)]"
-      >
-        {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
-        <Lattice
-          progress={progress}
-          loading={!!load}
-          bits={pre ? 4 : quant || 16}
-          active={writing}
-          className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
-        />
-        <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:sr-only">
-          <h1 className="text-[15px] font-semibold tracking-[-0.02em]">ullm</h1>
-          <a
-            href={REPO}
-            target="_blank"
-            rel="noopener"
-            title="Source on GitHub"
-            aria-label="Source on GitHub"
-            className="flex size-11 items-center justify-center text-muted-foreground hover:text-foreground narrow:hidden"
-          >
-            <GitHubMark className="size-4.5" />
-          </a>
-        </div>
-        <div className="flex-1 narrow:hidden" />
-        <div className="relative flex-none bg-background before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-28 before:bg-linear-to-b before:from-transparent before:to-background narrow:bg-transparent narrow:before:hidden">
-          {/* the weights meter */}
-          <div className="mx-7 h-0.5 bg-border narrow:hidden">
-            <div
-              className={cn(
-                "h-full bg-meter transition-[width,opacity] duration-200",
-                !load && "opacity-0 duration-700",
-              )}
-              style={{ width: `${progress * 100}%` }}
-            />
-          </div>
-          <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:flex-row narrow:items-center narrow:gap-1.5 narrow:p-2">
-            <ModelPicker
-              model={model}
-              quant={quant}
-              onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
-              sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
-            />
-            <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">
-              {/* the block holds two lines of this (77px: 2 × 25.5, the gap, the speed line), so a fact that wraps
-                  once loaded doesn't move anything */}
-              <p className="font-serif text-[17px] leading-normal text-soft">{fact}</p>
-              {/* always there, so nothing moves when a reply starts */}
-              {/* the live speed while a reply is written; otherwise the latest on the model: loaded, saved, or the
-                  last reply's speed */}
-              <p className={cn("flex h-[18px] items-center gap-2.5", writing ? "text-meter" : "text-muted-foreground")}>
-                {(writing || line) && (
-                  <span
-                    aria-hidden
-                    className={cn("size-2 rounded-[2px]", writing ? "bg-meter" : "bg-muted-foreground/40")}
-                  />
-                )}
-                {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
-              </p>
-            </div>
-            <Weights
-              model={model}
-              quant={quant}
-              vocab={vocab}
-              pre={pre}
-              disabled={(busy && !failed) || !model}
-              className="narrow:hidden"
-            />
-            <Credits className="-my-2 narrow:hidden" />
-            {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button
-                  variant="ghost"
-                  aria-label="New chat, save, resume, weights"
-                  className="hidden size-12 flex-none rounded-xl bg-card/75 backdrop-blur-md hover:bg-secondary narrow:flex dark:hover:bg-secondary"
-                >
-                  <Ellipsis className="size-5" />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent
-                align="end"
-                sideOffset={8}
-                className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
-              >
-                {/* three across: each icon over its label */}
-                <div className="grid grid-cols-3 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
-                  {actions}
-                </div>
-                <Weights model={model} quant={quant} vocab={vocab} pre={pre} disabled={(busy && !failed) || !model} />
-                <Credits className="-my-2" />
-              </PopoverContent>
-            </Popover>
-          </div>
-        </div>
-      </aside>
-
-      <div className="relative flex min-h-0 min-w-0 flex-1">
-        {/* one scroller for the whole column, so its scrollbar runs full height: the actions stick to its top and the
-          composer to its bottom, each over a fade, and the conversation passes under them */}
-        <main
-          ref={log}
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
+    <SidebarProvider defaultOpen={false} style={{ "--sidebar-width": "22rem" } as CSSProperties}>
+      <div className="relative flex h-dvh min-w-0 flex-1 narrow:fixed narrow:inset-x-0 narrow:top-(--vvt) narrow:h-(--vvh) narrow:flex-col narrow:px-[env(safe-area-inset-left)]">
+        {/* the model, as an object: its weights on the GPU, what it is, how it's stored */}
+        <aside
+          aria-label="Model"
+          className="die relative flex w-[clamp(380px,34vw,460px)] flex-none flex-col border-r bg-background text-foreground narrow:w-auto narrow:border-r-0 narrow:border-b narrow:pt-[env(safe-area-inset-top)]"
         >
-          <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
-            {actions}
-            <input
-              ref={file}
-              type="file"
-              accept=".ullm"
-              hidden
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) start(f).then(() => (e.target.value = ""));
-              }}
-            />
+          {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
+          <Lattice
+            progress={progress}
+            loading={!!load}
+            bits={pre ? 4 : quant || 16}
+            active={writing}
+            className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
+          />
+          <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:sr-only">
+            <h1 className="text-[15px] font-semibold tracking-[-0.02em]">ullm</h1>
+            <a
+              href={REPO}
+              target="_blank"
+              rel="noopener"
+              title="Source on GitHub"
+              aria-label="Source on GitHub"
+              className="flex size-11 items-center justify-center text-muted-foreground hover:text-foreground narrow:hidden"
+            >
+              <GitHubMark className="size-4.5" />
+            </a>
           </div>
-
-          <div
-            aria-live="polite"
-            className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
-          >
-            {shown.length ? (
-              shown.map((m, i) =>
-                m.role === "user" ? (
-                  <p
-                    key={i}
-                    className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
+          <div className="flex-1 narrow:hidden" />
+          <div className="relative flex-none bg-background before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-28 before:bg-linear-to-b before:from-transparent before:to-background narrow:bg-transparent narrow:before:hidden">
+            {/* the weights meter */}
+            <div className="mx-7 h-0.5 bg-border narrow:hidden">
+              <div
+                className={cn(
+                  "h-full bg-meter transition-[width,opacity] duration-200",
+                  !load && "opacity-0 duration-700",
+                )}
+                style={{ width: `${progress * 100}%` }}
+              />
+            </div>
+            <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:flex-row narrow:items-center narrow:gap-1.5 narrow:p-2">
+              <ModelPicker
+                model={model}
+                quant={quant}
+                onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
+                sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
+              />
+              <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">
+                {/* the block holds two lines of this (77px: 2 × 25.5, the gap, the speed line), so a fact that wraps
+                  once loaded doesn't move anything */}
+                <p className="font-serif text-[17px] leading-normal text-soft">{fact}</p>
+                {/* always there, so nothing moves when a reply starts */}
+                {/* the live speed while a reply is written; otherwise the latest on the model: loaded, saved, or the
+                  last reply's speed */}
+                <p
+                  className={cn("flex h-[18px] items-center gap-2.5", writing ? "text-meter" : "text-muted-foreground")}
+                >
+                  {(writing || line) && (
+                    <span
+                      aria-hidden
+                      className={cn("size-2 rounded-[2px]", writing ? "bg-meter" : "bg-muted-foreground/40")}
+                    />
+                  )}
+                  {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
+                </p>
+              </div>
+              <Weights
+                model={model}
+                quant={quant}
+                pre={pre}
+                disabled={(busy && !failed) || !model}
+                className="narrow:hidden"
+              />
+              <Credits className="-my-2 narrow:hidden" />
+              {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    aria-label="New chat, save, resume, weights"
+                    className="hidden size-12 flex-none rounded-xl bg-card/75 backdrop-blur-md hover:bg-secondary narrow:flex dark:hover:bg-secondary"
                   >
-                    {m.content}
-                  </p>
-                ) : (
-                  // markdown, its new words marked in amber as they come (plain text, should the renderer be late)
-                  <Fragment key={i}>
-                    <Suspense fallback={<p className={REPLY}>{m.content}</p>}>
-                      <Markdown text={m.content} live={m.live} className={REPLY} />
-                    </Suspense>
-                    {!m.live && (
-                      <p className="mt-2 flex gap-3 text-[11px] text-muted-foreground">
-                        {m.note}
-                        <CopyReply text={m.content} />
-                      </p>
-                    )}
-                  </Fragment>
-                ),
-              )
-            ) : noGpu ? (
-              <NoGpu api={noGpu.api} />
-            ) : (
-              <Note model={model} failed={failed} />
-            )}
+                    <Ellipsis className="size-5" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  sideOffset={8}
+                  className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
+                >
+                  {/* four across: each icon over its label */}
+                  <div className="grid grid-cols-4 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
+                    {actions}
+                  </div>
+                  <Weights model={model} quant={quant} pre={pre} disabled={(busy && !failed) || !model} />
+                  <Credits className="-my-2" />
+                </PopoverContent>
+              </Popover>
+            </div>
           </div>
+        </aside>
 
-          {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
-            (keys from its fields bubble up here) */}
-          {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-          <form
-            onSubmit={send}
-            onKeyDown={(e) => {
-              if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-              if (e.metaKey || e.ctrlKey || e.target === input.current) {
-                e.preventDefault();
-                e.currentTarget.requestSubmit();
-              }
-            }}
-            className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          {/* one scroller for the whole column, so its scrollbar runs full height: the actions stick to its top and the
+          composer to its bottom, each over a fade, and the conversation passes under them */}
+          <main
+            ref={log}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
           >
-            <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
-              <textarea
-                ref={input}
-                rows={1}
-                placeholder={llm || busy ? "Ask something" : "Choose a model first"}
-                title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
-                aria-label="Message"
-                disabled={busy || !llm}
-                value={draft}
-                className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+            <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
+              {actions}
+              <input
+                ref={file}
+                type="file"
+                accept=".ullm"
+                hidden
                 onChange={(e) => {
-                  setDraft(e.target.value);
-                  // it grows with what's typed, up to its max-height; a log at its end stays there
-                  const l = log.current!,
-                    end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
-                  e.target.style.height = "auto";
-                  e.target.style.height = `${e.target.scrollHeight}px`;
-                  if (end) l.scrollTop = l.scrollHeight;
+                  const f = e.target.files?.[0];
+                  if (f) start(f).then(() => (e.target.value = ""));
                 }}
               />
-              <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
-                <Settings
-                  temp={temp}
-                  max={max}
-                  system={system}
-                  setTemp={setTemp}
-                  setMax={setMax}
-                  setSystem={setSystem}
+            </div>
+
+            <div
+              aria-live="polite"
+              className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
+            >
+              {shown.length ? (
+                shown.map((m, i) =>
+                  m.role === "user" ? (
+                    <p
+                      key={i}
+                      className="mt-7 mb-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-soft before:text-muted-foreground before:content-['›__']"
+                    >
+                      {m.content}
+                    </p>
+                  ) : (
+                    // markdown, its new words marked in amber as they come (plain text, should the renderer be late)
+                    <Fragment key={i}>
+                      <Suspense fallback={<p className={REPLY}>{m.content}</p>}>
+                        <Markdown text={m.content} live={m.live} className={REPLY} />
+                      </Suspense>
+                      {!m.live && (
+                        <p className="mt-2 flex gap-3 text-[11px] text-muted-foreground">
+                          {m.note}
+                          <CopyReply text={m.content} />
+                        </p>
+                      )}
+                    </Fragment>
+                  ),
+                )
+              ) : noGpu ? (
+                <NoGpu api={noGpu.api} />
+              ) : (
+                <Note model={model} failed={failed} />
+              )}
+            </div>
+
+            {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
+            (keys from its fields bubble up here) */}
+            {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+            <form
+              onSubmit={send}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+                if (e.metaKey || e.ctrlKey || e.target === input.current) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
+            >
+              <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
+                <textarea
+                  ref={input}
+                  rows={1}
+                  placeholder={llm || busy ? "Ask something" : "Choose a model first"}
+                  title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
+                  aria-label="Message"
+                  disabled={busy || !llm}
+                  value={draft}
+                  className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    // it grows with what's typed, up to its max-height; a log at its end stays there
+                    const l = log.current!,
+                      end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
+                    e.target.style.height = "auto";
+                    e.target.style.height = `${e.target.scrollHeight}px`;
+                    if (end) l.scrollTop = l.scrollHeight;
+                  }}
                 />
-                <Button
-                  // while a reply is written, Send is Stop (same size, so nothing moves)
-                  type={writing ? "button" : "submit"}
-                  onClick={writing ? () => (stop.current = true) : undefined}
-                  disabled={busy && !writing}
-                  aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
-                  className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
-                >
-                  {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
-                  <span className="grid narrow:hidden">
-                    <span
-                      className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", writing && "invisible")}
-                    >
-                      Send
-                      <Kbd className={KBD}>
-                        {MAC ? <Command className="size-3.5" /> : "Ctrl"}
-                        <CornerDownLeft className="size-3.5" />
-                      </Kbd>
+                <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
+                  <Button
+                    // while a reply is written, Send is Stop (same size, so nothing moves)
+                    type={writing ? "button" : "submit"}
+                    onClick={writing ? () => (stop.current = true) : undefined}
+                    disabled={busy && !writing}
+                    aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
+                    className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
+                  >
+                    {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
+                    <span className="grid narrow:hidden">
+                      <span
+                        className={cn(
+                          "flex items-center justify-between gap-3 [grid-area:1/1]",
+                          writing && "invisible",
+                        )}
+                      >
+                        Send
+                        <Kbd className={KBD}>
+                          {MAC ? <Command className="size-3.5" /> : "Ctrl"}
+                          <CornerDownLeft className="size-3.5" />
+                        </Kbd>
+                      </span>
+                      <span
+                        className={cn(
+                          "flex items-center justify-between gap-3 [grid-area:1/1]",
+                          !writing && "invisible",
+                        )}
+                      >
+                        Stop
+                        <Kbd className={KBD}>Esc</Kbd>
+                      </span>
                     </span>
-                    <span
-                      className={cn("flex items-center justify-between gap-3 [grid-area:1/1]", !writing && "invisible")}
-                    >
-                      Stop
-                      <Kbd className={KBD}>Esc</Kbd>
+                    <span className="hidden narrow:contents">
+                      <span className="sr-only">{writing ? "Stop" : "Send"}</span>
+                      {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
                     </span>
-                  </span>
-                  <span className="hidden narrow:contents">
-                    <span className="sr-only">{writing ? "Stop" : "Send"}</span>
-                    {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
-                  </span>
-                </Button>
+                  </Button>
+                </div>
+              </div>
+              {/* an error gets a line of its own, under the box */}
+              {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
+            </form>
+          </main>
+          {/* a model loading: how far, over the column (the conversation stays under it, and carries over); it shows
+          only if loading takes a moment */}
+          {load && (
+            <div className="absolute inset-0 z-20 grid animate-in place-items-center bg-background/60 p-4 backdrop-blur-[2px] delay-300 duration-300 fade-in fill-mode-backwards">
+              <div className="w-[min(400px,100%)] rounded-[14px] border bg-card p-6 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)]">
+                <p className="text-muted-foreground">
+                  {load.resuming ? "Resuming a saved conversation" : "Loading onto your GPU"}
+                </p>
+                <p className="mt-1 truncate font-serif text-[22px] leading-[1.3] font-semibold tracking-[-0.01em]">
+                  {load.resuming ? "From your file" : repoName(model)}
+                </p>
+                <progress
+                  aria-label="Weights loaded"
+                  value={progress}
+                  className="mt-5 block h-1 w-full appearance-none overflow-hidden rounded-full bg-border [&::-moz-progress-bar]:bg-meter [&::-webkit-progress-bar]:bg-border [&::-webkit-progress-value]:bg-meter"
+                />
+                <p className="mt-3 flex justify-between text-soft tabular-nums">
+                  <span>{load.total ? `${mb(load.got)} of ${mb(load.total)} MB` : "Starting…"}</span>
+                  {/* a fixed width: nothing moves when a digit is added */}
+                  {load.total > 0 && <span className="w-[4ch] text-right">{Math.floor(progress * 100)}%</span>}
+                </p>
+                <p className="mt-4 leading-relaxed text-muted-foreground">
+                  {turns.length ? "The conversation carries over." : "It downloads once; this browser keeps it."}
+                </p>
               </div>
             </div>
-            {/* an error gets a line of its own, under the box */}
-            {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
-          </form>
-        </main>
-        {/* a model loading: how far, over the column (the conversation stays under it, and carries over); it shows
-          only if loading takes a moment */}
-        {load && (
-          <div className="absolute inset-0 z-20 grid animate-in place-items-center bg-background/60 p-4 backdrop-blur-[2px] delay-300 duration-300 fade-in fill-mode-backwards">
-            <div className="w-[min(400px,100%)] rounded-[14px] border bg-card p-6 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)]">
-              <p className="text-muted-foreground">
-                {load.resuming ? "Resuming a saved conversation" : "Loading onto your GPU"}
-              </p>
-              <p className="mt-1 truncate font-serif text-[22px] leading-[1.3] font-semibold tracking-[-0.01em]">
-                {load.resuming ? "From your file" : repoName(model)}
-              </p>
-              <progress
-                aria-label="Weights loaded"
-                value={progress}
-                className="mt-5 block h-1 w-full appearance-none overflow-hidden rounded-full bg-border [&::-moz-progress-bar]:bg-meter [&::-webkit-progress-bar]:bg-border [&::-webkit-progress-value]:bg-meter"
-              />
-              <p className="mt-3 flex justify-between text-soft tabular-nums">
-                <span>{load.total ? `${mb(load.got)} of ${mb(load.total)} MB` : "Starting…"}</span>
-                {/* a fixed width: nothing moves when a digit is added */}
-                {load.total > 0 && <span className="w-[4ch] text-right">{Math.floor(progress * 100)}%</span>}
-              </p>
-              <p className="mt-4 leading-relaxed text-muted-foreground">
-                {turns.length ? "The conversation carries over." : "It downloads once; this browser keeps it."}
-              </p>
-            </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
-    </div>
+      <SettingsPanel
+        vocab={vocab}
+        locked={(busy && !failed) || !model}
+        temp={temp}
+        max={max}
+        system={system}
+        setTemp={setTemp}
+        setMax={setMax}
+        setSystem={setSystem}
+      />
+    </SidebarProvider>
   );
 }
 
@@ -645,58 +669,40 @@ function Segmented<T extends number>({
   );
 }
 
-// how the weights sit on the GPU, and which tokens a reply may use; a change reloads the model. pre: the model's
-// quantization method, if it was published in 4 bits: then that is the only choice
+// how the weights sit on the GPU; a change reloads the model. pre: the model's quantization method, if it was
+// published in 4 bits: then that is the only choice
 function Weights({
   model,
   quant,
-  vocab,
   pre,
   disabled,
   className,
 }: {
   model: string;
   quant: Quant;
-  vocab: number;
   pre?: string;
   disabled: boolean;
   className?: string;
 }) {
   return (
-    <div className={cn("flex min-w-0 flex-col gap-4.5", className)}>
-      <fieldset className="flex min-w-0 flex-col gap-2">
-        <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
-        <Segmented
-          options={pre ? [4] : ([0, 8, 4] as Quant[])}
-          value={pre ? 4 : quant}
-          label={(q) => QUANTS[q]}
-          onPick={(q) => go(model, q)}
-          disabled={disabled}
-        />
-        {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
-        <Notes
-          notes={{
-            ...QUANT_NOTES,
-            1: `Published in 4 bits (${pre?.toUpperCase() ?? "AWQ"}): its weights load as they are.`,
-          }}
-          value={pre ? 1 : quant}
-        />
-      </fieldset>
-      <fieldset className="flex min-w-0 flex-col gap-2">
-        <legend className="mb-2 text-muted-foreground">Tokens a reply may use</legend>
-        <Segmented
-          options={[0, VOCAB]}
-          value={vocab}
-          label={(v) => (v ? "Common" : "All")}
-          onPick={(v) => {
-            localStorage.setItem("ullm.vocab", v ? "common" : "all");
-            dispatchEvent(new PopStateEvent("popstate")); // App boots it in place, as for go()
-          }}
-          disabled={disabled}
-        />
-        <Notes notes={VOCAB_NOTES} value={vocab} />
-      </fieldset>
-    </div>
+    <fieldset className={cn("flex min-w-0 flex-col gap-2", className)}>
+      <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
+      <Segmented
+        options={pre ? [4] : ([0, 8, 4] as Quant[])}
+        value={pre ? 4 : quant}
+        label={(q) => QUANTS[q]}
+        onPick={(q) => go(model, q)}
+        disabled={disabled}
+      />
+      {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
+      <Notes
+        notes={{
+          ...QUANT_NOTES,
+          1: `Published in 4 bits (${pre?.toUpperCase() ?? "AWQ"}): its weights load as they are.`,
+        }}
+        value={pre ? 1 : quant}
+      />
+    </fieldset>
   );
 }
 
@@ -713,8 +719,26 @@ function Notes({ notes, value }: { notes: Record<number, string>; value: number 
   );
 }
 
-// the next reply's settings, behind a button that says what they are
-function Settings({
+// the next replies' settings: the button opens them in a side panel (shadcn's sidebar, on the right; a sheet on phones)
+function Settings({ temp, max, system }: { temp: number; max: number; system: string }) {
+  const { toggleSidebar } = useSidebar();
+  return (
+    <Button
+      variant="outline"
+      title="Temperature, reply length, system prompt, tokens"
+      aria-label={`Settings: temperature ${temp}, up to ${max} tokens${system.trim() ? ", a system prompt" : ""}`}
+      onClick={toggleSidebar}
+      className={ACTION}
+    >
+      <SlidersHorizontal />
+      Settings
+    </Button>
+  );
+}
+
+function SettingsPanel({
+  vocab,
+  locked,
   temp,
   max,
   system,
@@ -722,6 +746,8 @@ function Settings({
   setMax,
   setSystem,
 }: {
+  vocab: number;
+  locked: boolean; // the vocabulary reloads the model: not mid-load, mid-reply, or with none
   temp: number;
   max: number;
   system: string;
@@ -729,32 +755,22 @@ function Settings({
   setMax: (n: number) => void;
   setSystem: (s: string) => void;
 }) {
+  const { setOpen, setOpenMobile } = useSidebar();
   const t = String(temp);
   return (
-    <Popover>
-      <PopoverTrigger asChild>
+    <Sidebar side="right" className="font-mono text-xs">
+      <SidebarHeader className="flex-row items-center justify-between pt-3 pr-3 pl-6">
+        <h2 className="font-serif text-xl">Settings</h2>
         <Button
-          type="button"
           variant="ghost"
-          aria-label={`Reply settings: temperature ${t}, up to ${max} tokens${system.trim() ? ", a system prompt" : ""}`}
-          className="h-11 gap-2.5 rounded-[10px] px-3 text-xs font-normal text-soft hover:bg-secondary narrow:order-1 narrow:size-11 narrow:p-0 dark:hover:bg-secondary"
+          aria-label="Close settings"
+          onClick={() => (setOpen(false), setOpenMobile(false))}
+          className="size-11 text-muted-foreground"
         >
-          <SlidersHorizontal className="size-[18px] narrow:size-5" />
-          {/* shorter as the composer narrows, so the status beside it always fits */}
-          <span className="tabular-nums narrow:hidden">
-            <span className="@max-[36rem]:hidden">Temperature </span>
-            {t}, <span className="@max-[36rem]:hidden">up to </span>
-            {max}
-            <span className="@max-[28rem]:hidden"> tokens</span>
-          </span>
+          <X className="size-4.5" />
         </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        side="top"
-        align="start"
-        sideOffset={10}
-        className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-6 rounded-[14px] p-4 font-mono text-xs"
-      >
+      </SidebarHeader>
+      <SidebarContent className="gap-7 px-6 pt-2 pb-6">
         <div className="flex flex-col gap-3">
           <div className="flex items-baseline justify-between">
             <span className="font-semibold">Temperature</span>
@@ -789,8 +805,22 @@ function Settings({
             Goes before the conversation, to set how the model replies. Empty: the model's own default.
           </p>
         </div>
-      </PopoverContent>
-    </Popover>
+        <fieldset className="flex min-w-0 flex-col gap-2">
+          <legend className="mb-3 font-semibold">Tokens a reply may use</legend>
+          <Segmented
+            options={[0, VOCAB]}
+            value={vocab}
+            label={(v) => (v ? "Common" : "All")}
+            onPick={(v) => {
+              localStorage.setItem("ullm.vocab", v ? "common" : "all");
+              dispatchEvent(new PopStateEvent("popstate")); // App boots it in place, as for go()
+            }}
+            disabled={locked}
+          />
+          <Notes notes={VOCAB_NOTES} value={vocab} />
+        </fieldset>
+      </SidebarContent>
+    </Sidebar>
   );
 }
 
