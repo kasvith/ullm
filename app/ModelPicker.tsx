@@ -4,6 +4,8 @@ import { cachedModels } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Kbd } from "@/components/ui/kbd";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Storage } from "./Storage.tsx";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
@@ -149,11 +151,13 @@ export function ModelPicker({
   model,
   quant,
   sub,
+  shortcut,
   onClear,
 }: {
   model: string;
   quant: number;
   sub?: ReactNode;
+  shortcut: { shown: string; aria: string }; // opens it
   onClear: () => void;
 }) {
   const [open, setOpen] = useState(!model); // nothing loaded yet: the list is the first thing to do
@@ -203,24 +207,35 @@ export function ModelPicker({
   return (
     <>
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogTrigger asChild>
-          <Button
-            variant="outline"
-            aria-label={model ? `Model: ${model}` : "Choose a model"}
-            className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
-          >
-            <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
-              <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
-              <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
-                {model.slice(at) || "Choose a model"}
-              </span>
-              {sub && (
-                <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">{sub}</span>
-              )}
-            </span>
-            <ChevronsUpDown className="size-4.5 text-soft" />
-          </Button>
-        </DialogTrigger>
+        <Tooltip delayDuration={600}>
+          <TooltipTrigger asChild>
+            <DialogTrigger asChild>
+              <Button
+                variant="outline"
+                aria-keyshortcuts={shortcut.aria}
+                aria-label={model ? `Model: ${model}` : "Choose a model"}
+                className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
+              >
+                <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
+                  <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
+                  <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
+                    {model.slice(at) || "Choose a model"}
+                  </span>
+                  {sub && (
+                    <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">
+                      {sub}
+                    </span>
+                  )}
+                </span>
+                <ChevronsUpDown className="size-4.5 text-soft" />
+              </Button>
+            </DialogTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="flex items-center gap-2 font-mono narrow:hidden">
+            Choose a model
+            <Kbd className="font-mono">{shortcut.shown}</Kbd>
+          </TooltipContent>
+        </Tooltip>
         <DialogContent
           showCloseButton={false}
           aria-describedby={undefined}

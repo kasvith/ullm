@@ -6,8 +6,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import {
   ArrowUp,
@@ -27,12 +29,12 @@ import {
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, NoWebGPU, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
-import { ButtonGroup } from "@/components/ui/button-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sidebar, SidebarContent, SidebarHeader, SidebarProvider, useSidebar } from "@/components/ui/sidebar";
 import { Slider } from "@/components/ui/slider";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
 import { NoGpu } from "./NoGpu.tsx";
@@ -89,6 +91,12 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
   return ok(v) ? v : d;
 };
 const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+// a shortcut as this platform writes it (⇧⌘O; Ctrl+Shift+O) and as aria-keyshortcuts does (Meta+Shift+O)
+type Keys = { shown: string; aria: string };
+const keys = (k: string, shift = false): Keys => ({
+  shown: MAC ? `${shift ? "⇧" : ""}⌘${k}` : `Ctrl+${shift ? "Shift+" : ""}${k}`,
+  aria: `${MAC ? "Meta" : "Control"}+${shift ? "Shift+" : ""}${k}`,
+});
 const ACTION = "h-10 gap-2 rounded-[9px] pr-4 pl-3 text-xs hover:bg-secondary [&_svg]:size-[18px]"; // New chat, Save, Resume, Settings
 const REPLY = "max-w-[62ch] font-serif text-lg leading-[1.65]";
 const KBD = "h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70"; // on the light Send button
@@ -201,6 +209,21 @@ export function App() {
     addEventListener("keydown", esc);
     return () => removeEventListener("keydown", esc);
   }, [writing]);
+  // ⌘/Ctrl shortcuts press the button that declares them (aria-keyshortcuts): what a click does, nothing while it's
+  // disabled. ⌘K the model, ⇧⌘O a new chat, ⌘S save, ⌘O resume, ⌘, settings
+  useEffect(() => {
+    const press = (e: KeyboardEvent) => {
+      if (!(MAC ? e.metaKey : e.ctrlKey) || e.altKey || e.repeat) return;
+      const b = document.querySelector<HTMLElement>(
+        `[aria-keyshortcuts="${CSS.escape(keys(e.key.toUpperCase(), e.shiftKey).aria)}"]`,
+      );
+      if (!b) return;
+      e.preventDefault();
+      b.click();
+    };
+    addEventListener("keydown", press);
+    return () => removeEventListener("keydown", press);
+  }, []);
   // the picker and the weights buttons change the URL; so do back and forward. Mid-load or mid-reply there's no
   // stopping the GPU, so then the page reloads instead; so does back to no model
   useEffect(() => {
@@ -318,41 +341,40 @@ export function App() {
       ? `${count(llm.params)} in ${bitsText}, ${mb(llm.gpuBytes)} MB on the GPU`
       : "Nothing loaded";
 
-  const actions = (
+  // the conversation's actions, and the settings: in the top bar (bar) or a phone's menu
+  const actions = (bar: boolean) => (
     <>
-      <Button
-        variant="outline"
-        title="Start a new conversation with this model"
+      <Action
+        bar={bar}
+        named
+        icon={<SquarePen />}
+        label="New chat"
+        tip="Start over with this model"
+        keys={keys("O", true)}
         disabled={!turns.length}
         onClick={newChat}
-        className={ACTION}
-      >
-        <SquarePen />
-        New chat
-      </Button>
-      <Button
-        variant="outline"
-        title="Save this conversation, and what the model remembers of it, to a small file"
+      />
+      <Action
+        bar={bar}
+        icon={<Download />}
+        label="Save"
+        tip="Save the conversation to a file"
+        keys={keys("S")}
         disabled={busy || !llm}
         onClick={save}
-        className={ACTION}
-      >
-        <Download />
-        Save
-      </Button>
-      <Button
-        variant="outline"
-        title="Open a saved .ullm file"
+      />
+      <Action
+        bar={bar}
+        icon={<FolderOpen />}
+        label="Resume"
+        tip="Resume a saved conversation"
+        keys={keys("O")}
         disabled={busy && !failed}
         onClick={() => file.current?.click()}
-        className={ACTION}
-      >
-        <FolderOpen />
-        Resume
-      </Button>
+      />
+      <Settings bar={bar} temp={temp} max={max} system={system} />
     </>
   );
-  const settings = <Settings temp={temp} max={max} system={system} />;
 
   return (
     <SidebarProvider defaultOpen={false} style={{ "--sidebar-width": "22rem" } as CSSProperties}>
@@ -399,6 +421,7 @@ export function App() {
               <ModelPicker
                 model={model}
                 quant={quant}
+                shortcut={keys("K")}
                 onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
                 sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
               />
@@ -447,8 +470,7 @@ export function App() {
                 >
                   {/* four across: each icon over its label */}
                   <div className="grid grid-cols-4 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
-                    {actions}
-                    {settings}
+                    {actions(false)}
                   </div>
                   <Weights model={model} quant={quant} pre={pre} disabled={(busy && !failed) || !model} />
                   <Credits className="-my-2" />
@@ -466,9 +488,7 @@ export function App() {
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
           >
             <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
-              {/* the conversation's actions together, the replies' settings apart */}
-              <ButtonGroup>{actions}</ButtonGroup>
-              {settings}
+              {actions(true)}
               <input
                 ref={file}
                 type="file"
@@ -724,19 +744,66 @@ function Notes({ notes, value }: { notes: Record<number, string>; value: number 
 }
 
 // the next replies' settings: the button opens them in a side panel (shadcn's sidebar, on the right; a sheet on phones)
-function Settings({ temp, max, system }: { temp: number; max: number; system: string }) {
+function Settings({ bar, temp, max, system }: { bar: boolean; temp: number; max: number; system: string }) {
   const { toggleSidebar } = useSidebar();
   return (
-    <Button
-      variant="outline"
-      title="Temperature, reply length, system prompt, tokens"
+    <Action
+      bar={bar}
+      icon={<SlidersHorizontal />}
+      label="Settings"
+      tip="Settings"
+      keys={keys(",")}
       aria-label={`Settings: temperature ${temp}, up to ${max} tokens${system.trim() ? ", a system prompt" : ""}`}
       onClick={toggleSidebar}
-      className={ACTION}
+    />
+  );
+}
+
+// One of the top bar's buttons. There, New chat (named) shows its name and shortcut and the rest only an icon, a
+// tooltip naming what it does and its shortcut; in a phone's menu, each is its icon over its name.
+function Action({
+  bar,
+  named,
+  icon,
+  label,
+  tip,
+  keys: k,
+  ...props
+}: ComponentProps<typeof Button> & {
+  bar: boolean;
+  named?: boolean;
+  icon: ReactNode;
+  label: string;
+  tip: string;
+  keys: Keys;
+}) {
+  const bare = bar && !named; // an icon alone
+  const button = (
+    <Button
+      variant={bare ? "ghost" : "outline"}
+      aria-keyshortcuts={k.aria}
+      className={cn(ACTION, bare && "w-10 px-0 text-soft hover:text-foreground")}
+      {...props}
     >
-      <SlidersHorizontal />
-      Settings
+      {icon}
+      <span className={cn(bare && "sr-only")}>{label}</span>
+      {bar && named && (
+        <Kbd aria-hidden className="ml-1 font-mono text-[11px]">
+          {k.shown}
+        </Kbd>
+      )}
     </Button>
+  );
+  return bar ? (
+    <Tooltip>
+      <TooltipTrigger asChild>{button}</TooltipTrigger>
+      <TooltipContent side="bottom" className="flex items-center gap-2 font-mono">
+        {tip}
+        <Kbd className="font-mono">{k.shown}</Kbd>
+      </TooltipContent>
+    </Tooltip>
+  ) : (
+    button
   );
 }
 
