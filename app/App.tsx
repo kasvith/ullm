@@ -35,11 +35,24 @@ const REPO = "https://github.com/kasvith/ullm";
 // is faster; 4-bit is half that again, a little less exact (and too coarse for the smallest models)
 const QUANTS = { 8: "8-bit", 4: "4-bit", 0: "16-bit" } as const;
 type Quant = 0 | 4 | 8;
-// what the URL asks for
+// what the URL asks for, and the tokens a reply may use (boot()'s vocab: this browser's choice, kept in localStorage)
 const wanted = () => {
   const p = new URLSearchParams(location.search),
     q = Number(p.get("quant") ?? 8);
-  return { model: p.get("model") ?? DEFAULT_MODEL, quant: (q in QUANTS ? q : 8) as Quant };
+  return {
+    model: p.get("model") ?? DEFAULT_MODEL,
+    quant: (q in QUANTS ? q : 8) as Quant,
+    vocab: localStorage.getItem("ullm.vocab") === "common" ? VOCAB : 0,
+  };
+};
+// Common: a reply picks only from the first VOCAB token ids (and the special ones). Byte-level BPE vocabularies number
+// tokens about by frequency, so decode skips scoring the rest: most of lm_head, the largest matvec. Rarer words then
+// come out in pieces or as other words, even in English; scripts other than Latin mostly have no tokens left.
+const VOCAB = 32768;
+const VOCAB_NOTES: Record<number, string> = {
+  0: "Every token the model has: any language.",
+  [VOCAB]:
+    "Only its 32k commonest: up to a fifth faster with a large vocabulary (Qwen, Llama 3), but rarer words come out as others, even in English. Most other scripts break.",
 };
 const QUANT_NOTES: Record<Quant, string> = {
   0: "The weights as published: the largest and slowest.",
@@ -87,6 +100,7 @@ declare global {
 export function App() {
   const [model, setModel] = useState(() => wanted().model);
   const [quant, setQuant] = useState<Quant>(() => wanted().quant);
+  const [vocab, setVocab] = useState(() => wanted().vocab);
   const [llm, setLlm] = useState<Runtime | null>(null);
   const [failed, setFailed] = useState<string | null>(null); // why the first load failed
   const [noGpu, setNoGpu] = useState<NoWebGPU | null>(null); // no WebGPU: a screen of its own, with how to get it
@@ -116,7 +130,7 @@ export function App() {
 
   // boot a model in this page: on load, for another model or weights (the conversation carries over: every reply
   // prefills it in full), or from a saved file
-  async function start(snap?: Blob, want = snap ? { model, quant } : wanted()) {
+  async function start(snap?: Blob, want = snap ? { model, quant, vocab } : wanted()) {
     setBusy(true);
     setLoad({ got: 0, total: 0, resuming: !!snap });
     // another model or weights: free the GPU first, as both may not fit; a file keeps the old one until it loads
@@ -129,6 +143,7 @@ export function App() {
       // the lattice redraws at the new size as it loads
       setModel(want.model);
       setQuant(want.quant);
+      setVocab(want.vocab);
     }
     const t0 = performance.now();
     let next: Runtime;
@@ -137,6 +152,7 @@ export function App() {
         model: want.model,
         hf: import.meta.env.DEV ? "/hf" : undefined, // dev: the dev server's mirror of huggingface.co
         quant: want.quant,
+        vocab: want.vocab,
         snap,
         // a render per MB, not per network read
         onProgress: (_, got, total) =>
@@ -155,6 +171,7 @@ export function App() {
     setLlm(next);
     setModel(next.model);
     setQuant(next.quant as Quant);
+    setVocab(next.vocab);
     if (snap) setTurns(next.app?.messages ?? []);
     setLoad(null);
     setRate(null);
@@ -385,7 +402,7 @@ export function App() {
                 {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
               </p>
             </div>
-            <Weights model={model} quant={quant} disabled={busy && !failed} className="narrow:hidden" />
+            <Weights model={model} quant={quant} vocab={vocab} disabled={busy && !failed} className="narrow:hidden" />
             <Credits className="-my-2 narrow:hidden" />
             {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
             <Popover>
@@ -407,7 +424,7 @@ export function App() {
                 <div className="grid grid-cols-3 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
                   {actions}
                 </div>
-                <Weights model={model} quant={quant} disabled={busy && !failed} />
+                <Weights model={model} quant={quant} vocab={vocab} disabled={busy && !failed} />
                 <Credits className="-my-2" />
               </PopoverContent>
             </Popover>
@@ -619,40 +636,63 @@ function Segmented<T extends number>({
   );
 }
 
-// how the weights sit on the GPU; a change reloads the page (a fresh page gets a fresh GPU device)
+// how the weights sit on the GPU, and which tokens a reply may use; a change reloads the model
 function Weights({
   model,
   quant,
+  vocab,
   disabled,
   className,
 }: {
   model: string;
   quant: Quant;
+  vocab: number;
   disabled: boolean;
   className?: string;
 }) {
   return (
-    <fieldset className={cn("flex min-w-0 flex-col gap-2", className)}>
-      <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
-      <Segmented
-        options={[0, 8, 4] as Quant[]}
-        value={quant}
-        label={(q) => QUANTS[q]}
-        onPick={(q) => go(model, q)}
-        disabled={disabled}
-      />
-      {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
-      <div className="grid">
-        {([0, 8, 4] as Quant[]).map((q) => (
-          <p
-            key={q}
-            className={cn("[grid-area:1/1] leading-relaxed text-muted-foreground", q !== quant && "invisible")}
-          >
-            {QUANT_NOTES[q]} Changing it reloads the model.
-          </p>
-        ))}
-      </div>
-    </fieldset>
+    <div className={cn("flex min-w-0 flex-col gap-4.5", className)}>
+      <fieldset className="flex min-w-0 flex-col gap-2">
+        <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
+        <Segmented
+          options={[0, 8, 4] as Quant[]}
+          value={quant}
+          label={(q) => QUANTS[q]}
+          onPick={(q) => go(model, q)}
+          disabled={disabled}
+        />
+        {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
+        <Notes notes={QUANT_NOTES} value={quant} tail=" Changing it reloads the model." />
+      </fieldset>
+      <fieldset className="flex min-w-0 flex-col gap-2">
+        <legend className="mb-2 text-muted-foreground">Tokens a reply may use</legend>
+        <Segmented
+          options={[0, VOCAB]}
+          value={vocab}
+          label={(v) => (v ? "Common" : "All")}
+          onPick={(v) => {
+            localStorage.setItem("ullm.vocab", v ? "common" : "all");
+            dispatchEvent(new PopStateEvent("popstate")); // App boots it in place, as for go()
+          }}
+          disabled={disabled}
+        />
+        <Notes notes={VOCAB_NOTES} value={vocab} />
+      </fieldset>
+    </div>
+  );
+}
+
+// the note on the option picked; each takes the space of the longest
+function Notes({ notes, value, tail = "" }: { notes: Record<number, string>; value: number; tail?: string }) {
+  return (
+    <div className="grid">
+      {Object.entries(notes).map(([k, n]) => (
+        <p key={k} className={cn("[grid-area:1/1] leading-relaxed text-muted-foreground", +k !== value && "invisible")}>
+          {n}
+          {tail}
+        </p>
+      ))}
+    </div>
   );
 }
 
