@@ -2,11 +2,12 @@
 // a row per thread, its T tokens' sums in registers. Weights straight from memory (no workgroup tile to fill), each
 // 16-byte chunk loaded 2 chunks ahead; x through workgroup memory, 8 KB at a time.
 // Every sum is taken in the same order as in matmul.wgsl, so a token comes out bit for bit the same either way
-// (however a prompt is chunked): Y[b, r] is fma(w, x, ·) over k in order, w = unq * chunk scale (exact), x = X * nw;
+// (however a prompt is chunked): Y[b, r] is fma(w, x, ·) over k in order, w = (unq - zero point) * chunk scale (exact),
+// x = X * nw;
 // NORM's sum of squares is matmul's 8 loaders' partial sums (vec4 columns kc = j mod 8, in order), then those in
 // order; the epilogue pins the same values.
-// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, T. prelude: PER, unq4 (4 weights of a chunk times its scale), sw/su,
-// uw, bias, act, nw
+// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, T. prelude: PER, unq4 (4 weights of a chunk, less its zero point, times
+// its scale), sw/su, zw/zu, uw, bias, act, nw
 @group(0) @binding(0) var<storage, read> p: array<u32>;       // [pos0, n, tokens]
 @group(0) @binding(1) var<storage, read> W: array<vec4u>;
 @group(0) @binding(2) var<storage, read> X: array<vec4f>;     // [chunk, COLS]
@@ -58,13 +59,15 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   var w1 = W[row + min(1u, CQ - 1u)];
   var u0 = vec4u(0u);
   var u1 = vec4u(0u);
-  var s0 = vec2f(sw(row), 0.0);
-  var s1 = vec2f(sw(row + min(1u, CQ - 1u)), 0.0);
+  var s0 = vec4f(sw(row), 0.0, zw(row), 0.0); // scales of W and U, then their zero points
+  var s1 = vec4f(sw(row + min(1u, CQ - 1u)), 0.0, zw(row + min(1u, CQ - 1u)), 0.0);
   if (GLU) {
     u0 = uw(row);
     u1 = uw(row + min(1u, CQ - 1u));
     s0.y = su(row);
     s1.y = su(row + min(1u, CQ - 1u));
+    s0.w = zu(row);
+    s1.w = zu(row + min(1u, CQ - 1u));
   }
   for (var c0 = 0u; c0 < CQ; c0 += G) {
     workgroupBarrier();
@@ -83,12 +86,12 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let k2 = row + min(c0 + g + 2u, CQ - 1u);
       let w2 = W[k2];
       var u2 = vec4u(0u);
-      var s2 = vec2f(sw(k2), 0.0);
-      if (GLU) { u2 = uw(k2); s2.y = su(k2); }
+      var s2 = vec4f(sw(k2), 0.0, zw(k2), 0.0);
+      if (GLU) { u2 = uw(k2); s2.y = su(k2); s2.w = zu(k2); }
       for (var j4 = 0u; j4 < P4; j4++) {
-        let wq = unq4(w0, j4, s0.x);
+        let wq = unq4(w0, j4, s0.x, s0.z);
         var uq = vec4f(0.0);
-        if (GLU) { uq = unq4(u0, j4, s0.y); }
+        if (GLU) { uq = unq4(u0, j4, s0.y, s0.w); }
         for (var b = 0u; b < T; b++) {
           let x4 = xs[b * X4 + g * P4 + j4];
           for (var e = 0u; e < 4u; e++) {

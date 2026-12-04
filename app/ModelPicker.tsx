@@ -7,13 +7,23 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Storage } from "./Storage.tsx";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
-// a causal LM, not gated (the /hf mirror has no token), plain float safetensors. Searches also list the rest, with why.
+// a causal LM, not gated (the /hf mirror has no token), float safetensors or 4-bit AWQ / GPTQ ones. Searches also
+// list the rest, with why.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes per file byte, for 16-bit files
+// Published in 4 bits (AWQ, GPTQ; init() refuses their rarer variants): these load at 4-bit, as they are (their 16-bit
+// embeddings in 8 bits, as at 4-bit), so that is the size shown: 17/32 of a byte per 4-bit weight (with its group's
+// scale and zero point), and per byte of a downloaded repo's file about 0.75.
+const pre = (c: Config) =>
+  ["awq", "gptq"].includes(c.quantization_config?.quant_method ?? "") && c.quantization_config?.bits === 4;
 
-type Row = { id: string; gb: number; why: string; at?: number[] }; // at: the quants it's kept at (none: all)
-type Config = { model_type?: string; architectures?: string[] };
+type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean }; // at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16
+type Config = {
+  model_type?: string;
+  architectures?: string[];
+  quantization_config?: { quant_method?: string; bits?: number };
+};
 type HfModel = { id: string; gated?: unknown; config?: Config; safetensors?: { parameters?: Record<string, number> } };
 const found = new Map<string, Promise<Row[] | string>>(); // query -> rows, or an error message
 
@@ -29,9 +39,11 @@ const reason = (c: Config, gated?: unknown, packed?: string) =>
         ? `${c.model_type} not supported yet`
         : !c.architectures?.some((a) => a.endsWith("ForCausalLM"))
           ? "not a text generator"
-          : packed
-            ? `quantized (${packed})`
-            : "";
+          : c.quantization_config && !pre(c)
+            ? `quantized (${c.quantization_config.quant_method}${c.quantization_config.bits ? ` ${c.quantization_config.bits}-bit` : ""})`
+            : packed && !pre(c)
+              ? `quantized (${packed})`
+              : "";
 
 // Models that load without a download: in the dev server's HF mirror, or (a build) in this browser (its files, or
 // weights kept at some quants)
@@ -40,7 +52,13 @@ const downloaded = (): Promise<Row[]> =>
   (local ??= (import.meta.env.DEV ? fetch("/hf/downloaded.json").then((r) => r.json()) : cachedModels())
     .then((ms: { id: string; gb: number; config: Config; at?: number[] }[]) =>
       ms
-        .map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config), at: m.at }))
+        .map((m) => ({
+          id: m.id,
+          gb: pre(m.config) ? m.gb * 0.75 : m.gb,
+          why: reason(m.config),
+          at: m.at,
+          pre: pre(m.config),
+        }))
         .toSorted((a, b) => +!!a.why - +!!b.why || a.id.localeCompare(b.id)),
     )
     .catch(() => []));
@@ -54,9 +72,13 @@ async function catalog(q: string): Promise<Row[] | string> {
     if (!res.ok) throw res.status;
     const rows = ((await res.json()) as HfModel[])
       .map((m) => {
-        const p = Object.entries(m.safetensors?.parameters ?? {});
-        const gb = p.reduce((a, [t, k]) => a + k * (BYTES[t] ?? 1), 0) / 1e9;
-        return { id: m.id, gb, why: reason(m.config ?? {}, m.gated, p.find(([t]) => !BYTES[t])?.[0]) };
+        const p = Object.entries(m.safetensors?.parameters ?? {}),
+          c = m.config ?? {};
+        // (the API counts a packed 4-bit weight as an I32 parameter)
+        const bytes = (t: string) =>
+          pre(c) ? (t === "I32" ? 17 / 32 : (BYTES[t] ?? 1) * ON_GPU[8]!) : (BYTES[t] ?? 1);
+        const gb = p.reduce((a, [t, k]) => a + k * bytes(t), 0) / 1e9;
+        return { id: m.id, gb, why: reason(c, m.gated, p.find(([t]) => !BYTES[t])?.[0]), pre: pre(c) };
       })
       .filter((r) => r.gb >= 0.05); // < 50 MB: random-weight test fixtures
     return rows.filter((m) => !m.why).concat(q ? rows.filter((m) => m.why) : []);
@@ -113,7 +135,7 @@ export function ModelPicker({
     const t = setTimeout(
       async () => {
         const mine = (await downloaded()).filter(
-          (m) => (!m.at || m.at.includes(quant)) && m.id.toLowerCase().includes(query.toLowerCase()),
+          (m) => (!m.at || m.at.includes(m.pre ? 4 : quant)) && m.id.toLowerCase().includes(query.toLowerCase()),
         );
         if (stale) return;
         if (!found.has(query)) {
@@ -140,7 +162,7 @@ export function ModelPicker({
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);
-  const pick = (id: string) => (setOpen(false), go(id, quant));
+  const pick = (id: string, at4?: boolean) => (setOpen(false), go(id, at4 ? 4 : quant));
   const at = model.indexOf("/") + 1;
   const typed = q.trim(),
     asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
@@ -206,13 +228,13 @@ export function ModelPicker({
                       key={r.id}
                       value={r.id}
                       disabled={!!r.why}
-                      onSelect={() => pick(r.id)}
+                      onSelect={() => pick(r.id, r.pre)}
                       className="h-11"
                     >
                       <Current on={r.id === model} />
                       <RepoId id={r.id} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                        {r.why || gbText(r.gb * ON_GPU[quant]!)}
+                        {r.why || gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
                       </span>
                     </CommandItem>
                   ))}
@@ -221,11 +243,11 @@ export function ModelPicker({
               {runs.length > 0 && (
                 <CommandGroup heading="On Hugging Face">
                   {runs.map((r) => (
-                    <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id)} className="h-11">
+                    <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id, r.pre)} className="h-11">
                       <Current on={r.id === model} />
                       <RepoId id={r.id} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                        {gbText(r.gb * ON_GPU[quant]!)}
+                        {gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
                       </span>
                     </CommandItem>
                   ))}

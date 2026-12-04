@@ -10,7 +10,7 @@
 // AM (lm_head): each workgroup's largest row, as (value bits, token id; the last on ties), goes to amax, for argmax.
 // Its row r is W's row id(r): the output vocabulary's tokens (lib.rs, keep), in order.
 // consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, WG, LPR, SEG, ADD, GLU, NORM, EPS, AM.
-// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum, amax, id
+// prelude: PER, dotq, xsc, sw/su and zw/zu (chunk scales and zero points of W/U), uw, bias, act, nw, lanesum, amax, id
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
@@ -39,8 +39,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       var xs: XS;
       for (var j = 0u; j < P4; j++) { xs[j] = xw[j * TQ + i]; }
       let k = row + c0 + i;
-      s.x += dotq(W[k], xs) * sw(k);
-      if (GLU) { s.y += dotq(uw(k), xs) * su(k); }
+      s.x += dotq(W[k], xs, zw(k)) * sw(k);
+      if (GLU) { s.y += dotq(uw(k), xs, zu(k)) * su(k); }
     }
   }
   s = lanesum(s);

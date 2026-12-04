@@ -287,12 +287,15 @@ export function App() {
   const shown: Turn[] = writing ? [...turns, { role: "assistant", content: reply, live: true }] : turns;
   const progress = load ? (load.total ? load.got / load.total : 0) : llm ? 1 : 0;
   const fileBits = llm?.meta["config.json"]?.torch_dtype === "float32" ? "32-bit" : "16-bit"; // quant 0 keeps the files' type
+  // a repo published in 4 bits (AWQ, GPTQ): its matrices load as they are, whatever the weights setting
+  const pre: string | undefined = llm?.meta["config.json"]?.quantization_config?.quant_method;
+  const bitsText = pre ? `4-bit ${pre.toUpperCase()}` : quant ? QUANTS[quant] : fileBits;
   const fact = load
     ? load.total
       ? `${load.resuming ? "Resuming" : "Loading onto your GPU"}: ${mb(load.got)} of ${mb(load.total)} MB.`
       : `${load.resuming ? "Resuming" : "Loading"}…`
     : llm
-      ? `${count(llm.params)} parameters in ${quant ? QUANTS[quant] : fileBits}: ${mb(llm.gpuBytes)} MB on your GPU${llm.compat ? ", in WebGPU's compatibility mode" : ""}.`
+      ? `${count(llm.params)} parameters in ${bitsText}: ${mb(llm.gpuBytes)} MB on your GPU${llm.compat ? ", in WebGPU's compatibility mode" : ""}.`
       : "Nothing loaded.";
   // the same, in the phone's header
   const short = load
@@ -300,7 +303,7 @@ export function App() {
       ? `${load.resuming ? "Resuming" : "Loading"}: ${mb(load.got)} of ${mb(load.total)} MB`
       : `${load.resuming ? "Resuming" : "Loading"}…`
     : llm
-      ? `${count(llm.params)} in ${quant ? QUANTS[quant] : fileBits}, ${mb(llm.gpuBytes)} MB on the GPU`
+      ? `${count(llm.params)} in ${bitsText}, ${mb(llm.gpuBytes)} MB on the GPU`
       : "Nothing loaded";
 
   const actions = (
@@ -349,7 +352,7 @@ export function App() {
         <Lattice
           progress={progress}
           loading={!!load}
-          bits={quant || 16}
+          bits={pre ? 4 : quant || 16}
           active={writing}
           className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
         />
@@ -402,7 +405,14 @@ export function App() {
                 {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
               </p>
             </div>
-            <Weights model={model} quant={quant} vocab={vocab} disabled={busy && !failed} className="narrow:hidden" />
+            <Weights
+              model={model}
+              quant={quant}
+              vocab={vocab}
+              pre={pre}
+              disabled={busy && !failed}
+              className="narrow:hidden"
+            />
             <Credits className="-my-2 narrow:hidden" />
             {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
             <Popover>
@@ -424,7 +434,7 @@ export function App() {
                 <div className="grid grid-cols-3 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
                   {actions}
                 </div>
-                <Weights model={model} quant={quant} vocab={vocab} disabled={busy && !failed} />
+                <Weights model={model} quant={quant} vocab={vocab} pre={pre} disabled={busy && !failed} />
                 <Credits className="-my-2" />
               </PopoverContent>
             </Popover>
@@ -636,17 +646,20 @@ function Segmented<T extends number>({
   );
 }
 
-// how the weights sit on the GPU, and which tokens a reply may use; a change reloads the model
+// how the weights sit on the GPU, and which tokens a reply may use; a change reloads the model. pre: the model's
+// quantization method, if it was published in 4 bits: then that is the only choice
 function Weights({
   model,
   quant,
   vocab,
+  pre,
   disabled,
   className,
 }: {
   model: string;
   quant: Quant;
   vocab: number;
+  pre?: string;
   disabled: boolean;
   className?: string;
 }) {
@@ -655,14 +668,18 @@ function Weights({
       <fieldset className="flex min-w-0 flex-col gap-2">
         <legend className="mb-2 text-muted-foreground">Weights on the GPU</legend>
         <Segmented
-          options={[0, 8, 4] as Quant[]}
-          value={quant}
+          options={pre ? [4] : ([0, 8, 4] as Quant[])}
+          value={pre ? 4 : quant}
           label={(q) => QUANTS[q]}
           onPick={(q) => go(model, q)}
           disabled={disabled}
         />
         {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
-        <Notes notes={QUANT_NOTES} value={quant} tail=" Changing it reloads the model." />
+        <Notes
+          notes={{ ...QUANT_NOTES, 1: `Published in 4 bits (${pre?.toUpperCase()}): its weights load as they are.` }}
+          value={pre ? 1 : quant}
+          tail={pre ? "" : " Changing it reloads the model."}
+        />
       </fieldset>
       <fieldset className="flex min-w-0 flex-col gap-2">
         <legend className="mb-2 text-muted-foreground">Tokens a reply may use</legend>

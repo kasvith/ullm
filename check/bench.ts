@@ -18,6 +18,7 @@ const RUNS: [string, 0 | 4 | 8][] = [
   ["Qwen/Qwen2.5-0.5B-Instruct", 0],
   ["Qwen/Qwen2.5-0.5B-Instruct", 8],
   ["Qwen/Qwen2.5-0.5B-Instruct", 4],
+  ["Qwen/Qwen2.5-0.5B-Instruct-AWQ", 4], // published in 4 bits: repack.wgsl's Q4Z
   ["unsloth/Llama-3.2-1B-Instruct", 8],
   ["unsloth/Llama-3.2-1B-Instruct", 4],
   ["HuggingFaceTB/SmolLM2-135M-Instruct", 0],

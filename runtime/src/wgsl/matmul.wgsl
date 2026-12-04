@@ -7,8 +7,8 @@
 // prompt was chunked: the sums are explicit fma chains over k in order, and NORM's sum of squares 8 partial sums
 // (vec4 columns kc = j mod 8, in order), then those in order. Metal compiles with fast math, which may regroup sums
 // and products: pin() fixes a value where two kernels could otherwise round differently.
-// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, US. prelude: PER, unq (weight j of a 16-byte chunk), sw/su (chunk
-// scales of W/U), uw, bias, act, nw
+// consts: ROWS, COLS, CQ, ADD, GLU, NORM, EPS, US. prelude: PER, unq (weight j of a 16-byte chunk), sw/su and zw/zu
+// (chunk scales and zero points of W/U), uw, bias, act, nw
 // ponytail: plain shared-memory tiling, ~1 TFLOPS on M1 Pro; subgroup matrices when they leave experimental
 @group(0) @binding(0) var<storage, read> p: array<u32>;       // [pos0, n, tokens]
 @group(0) @binding(1) var<storage, read> W: array<vec4u>;
@@ -45,16 +45,17 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let ci = k0 / PER + c;
       var w = vec4u(0u);
       var u = vec4u(0u);
-      var sc = vec2f(0.0);
+      var sc = vec4f(0.0); // scales of W and U, then their zero points
       if (r0 + row < ROWS && ci < CQ) {
         let k = (r0 + row) * CQ + ci;
         w = W[k];
         sc.x = sw(k);
-        if (GLU) { u = uw(k); sc.y = su(k); }
+        sc.z = zw(k);
+        if (GLU) { u = uw(k); sc.y = su(k); sc.w = zu(k); }
       }
       for (var j = 0u; j < PER; j++) {
-        ws[(c * PER + j) * 64u + row] = unq(w, j) * sc.x;
-        if (GLU) { us[(c * PER + j) * 64u + row] = unq(u, j) * sc.y; }
+        ws[(c * PER + j) * 64u + row] = (unq(w, j) - sc.z) * sc.x;
+        if (GLU) { us[(c * PER + j) * 64u + row] = (unq(u, j) - sc.w) * sc.y; }
       }
     }
     let kc = k0 / 4u + t % 8u;

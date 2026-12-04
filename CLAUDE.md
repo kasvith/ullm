@@ -27,7 +27,8 @@ The browser is for UI work. There is no test runner:
   prompt are compared token for token with `check/refs/<org>__<repo>.json`. A prompt's KV cache must come out bit for bit the
   same however the prompt was chunked. Then a snapshot is resumed in a fresh runtime and must continue exactly.
 - `--quant 8` or `--quant 4`: weights quantized, checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight
-  `-tiny` models are skipped there.
+  `-tiny` models are skipped there. A repo published in 4 bits (AWQ, GPTQ) keeps its matrices as they are: both just
+  store its 16-bit embeddings in 8 bits.
 - `bun run bench` (check/bench.ts): load time, prefill tok/s (~350 and 1500 tokens) and decode tok/s (short, and 1500
   tokens deep), best of 3, per model and precision. Each number shows its change against main's last run, kept
   in the shared `.git/ullm-bench-main.json` (a run on main updates it), so a worktree needn't bench main; a model main
@@ -40,7 +41,9 @@ uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<
 uv run --with torch --with transformers python check/tiny.py <dir with config + tokenizer> models/hf/local/<name>
 ```
 
-`tiny.py` makes a 2-layer random-weight copy of an architecture, for models too big for an fp32 reference.
+`tiny.py` makes a 2-layer random-weight copy of an architecture, for models too big for an fp32 reference. ref.py runs
+an AWQ or GPTQ repo dequantized in memory, (q − z)·s in fp32 as the runtime computes it, so it is checked token for
+token like a 16-bit one.
 
 Rust changes need no rebuild step: the scripts run cargo first, and so does the dev server when a page requests
 `/ullm.wasm` (reload the page).
@@ -54,7 +57,9 @@ them. A model not there yet downloads on first use in the app, so ask before loa
   engine for tokenizer splits.
 - It exports `init`, `tokenize`, `prompt`, `forward`, `sample`, `save`/`load`/`state` and others.
 - `init()` reads `config.json`, which is where architectures are gated (by `model_type`). It turns the weights into GPU
-  buffers, stored as is or quantized to 8 or 4 bits on the GPU as they load (`quant.wgsl`).
+  buffers, stored as is or quantized to 8 or 4 bits on the GPU as they load (`quant.wgsl`). A repo published in 4 bits
+  (`quantization_config`: AWQ GEMM or GPTQ, groups of 128) has its matrices repacked as they load (`repack.wgsl`) into
+  Q4Z, our 4-bit layout with a zero point per group; the rest loads as usual.
 - It then records two programs, each a list of (bind group, workgroup counts) that the host replays: `prog` decodes one
   token, `pre` prefills a chunk of up to `CHUNK` = 128 prompt tokens.
 - Kernels are the WGSL files in `src/wgsl/`, specialized per model by prepending constants and small helper functions
