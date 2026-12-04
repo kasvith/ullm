@@ -15,7 +15,7 @@ bun run fmt      # fix formatting
 bun run build    # dist/: the Cloudflare Worker's static assets, ullm.wasm and sw.js
 bun run verify   # before every runtime commit: check:models at 16-bit, q8 and q4, then bench; fails on a failed check
 bun run check:models [<org>/<repo>] [--quant 8|4]   # the reference checks
-bun run bench [model] [0|4|8] [--profile]           # speed, against the last run
+bun run bench [model] [0|4|8] [--profile]           # speed, against main's last run
 ```
 
 The runtime's correctness and speed are checked by scripts, not in a browser: on this Mac's GPU through Dawn (Chrome's
@@ -29,8 +29,9 @@ The browser is for UI work. There is no test runner:
 - `--quant 8` or `--quant 4`: weights quantized, checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight
   `-tiny` models are skipped there.
 - `bun run bench` (check/bench.ts): load time, prefill tok/s (~350 and 1500 tokens) and decode tok/s (short, and 1500
-  tokens deep), best of 3, per model and precision. Each number shows its change against the last run, kept in
-  bench.json (gitignored); `--base old.json` compares with a saved one instead. `--profile`: per-kernel GPU ms.
+  tokens deep), best of 3, per model and precision. Each number shows its change against main's last run, kept
+  in the shared `.git/ullm-bench-main.json` (a run on main updates it), so a worktree needn't bench main; a model main
+  hasn't run: this checkout's last, in bench.json (gitignored). `--base old.json` compares with a saved one instead. `--profile`: per-kernel GPU ms.
 
 References come from HF transformers (needs uv):
 

@@ -34,9 +34,12 @@ const alive = (pid: number) => {
     return false;
   }
 };
+/** the repo's .git, which every worktree shares */
+export const common = Bun.spawnSync(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: root })
+  .stdout.toString()
+  .trim();
 if (!process.env.ULLM_GPU_LOCK) {
-  const git = Bun.spawnSync(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: root });
-  const lock = `${git.stdout.toString().trim()}/ullm-gpu.lock`;
+  const lock = `${common}/ullm-gpu.lock`;
   for (let said = false; ; await Bun.sleep(500)) {
     try {
       mkdirSync(lock);

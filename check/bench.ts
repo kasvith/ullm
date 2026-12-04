@@ -4,12 +4,13 @@
 // ref's chat prompt, ~1500 tokens deep and 4096 deep where the context takes it (64 tokens each); first +n: ms to a
 // chat follow-up's first token, n = 1, 16 or 48 new prompt tokens on the long prompt, cached. Best of 3: the GPU is
 // shared, and others only ever slow a run down. Prints a table, each number with its change against the last run of
-// the same model and precision, kept in bench.json (gitignored; --base <a saved one>: against that instead).
+// the same model and precision: main's, kept in the repo's shared .git (ullm-bench-main.json), so a worktree compares
+// with main without running it; else this checkout's, in bench.json (gitignored). --base <a saved one>: against that.
 // --profile: per-kernel GPU ms (host.ts's profile()) of decode (short, 1500 and 4096 deep), of prefill's last chunk
 // (at 1500 and 4096) and of a follow-up's 16 tokens.
 //   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
-import { local, root } from "./dawn.ts"; // first: before host.ts loads
+import { common, local, root } from "./dawn.ts"; // first: before host.ts loads
 import { boot } from "../host/host.ts";
 
 const RUNS: [string, 0 | 4 | 8][] = [
@@ -27,10 +28,18 @@ const DEEP = 1500,
 const args = process.argv.slice(2),
   profile = args.includes("--profile"),
   bi = args.indexOf("--base"),
-  last = await Bun.file(`${root}/bench.json`)
+  onMain = Bun.spawnSync(["git", "branch", "--show-current"], { cwd: root }).stdout.toString().trim() === "main",
+  shared = `${common}/ullm-bench-main.json`,
+  file = onMain ? shared : `${root}/bench.json`,
+  last = await Bun.file(file)
     .json()
     .catch(() => ({})),
-  base = bi < 0 ? last : await Bun.file(args[bi + 1]!).json(),
+  main = onMain
+    ? last
+    : await Bun.file(shared)
+        .json()
+        .catch(() => ({})),
+  base = bi < 0 ? { ...last, ...main } : await Bun.file(args[bi + 1]!).json(),
   pos = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1)),
   q = pos.find((a) => /^[048]$/.test(a)),
   want = pos.find((a) => a !== q);
@@ -133,6 +142,9 @@ for (const [model, quant] of runs) {
   llm.device.destroy();
 }
 console.log("tok/s, but load s, and first: ms to a follow-up's first token, n new prompt tokens on ~350 cached");
+console.log(
+  `changes: against ${bi < 0 ? (onMain ? "main's last run" : "main's last run, else this checkout's") : args[bi + 1]}`,
+);
 console.table(rows);
-await Bun.write(`${root}/bench.json`, JSON.stringify({ ...last, ...results }, null, 1));
+await Bun.write(file, JSON.stringify({ ...last, ...results }, null, 1));
 process.exit(); // Dawn keeps the event loop alive
