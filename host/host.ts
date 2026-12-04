@@ -191,7 +191,15 @@ export async function boot({
       if (off + n > file.bytes.length) throw new Error(`read past ${file.name} header`);
       u8(p, n).set(file.bytes.subarray(off, off + n));
     },
-    gpu_buf: (size: number) => mk.buf(Math.ceil(size / 16) * 16 || 16),
+    gpu_buf: (size: number) => {
+      // a tensor past the GPU's largest buffer (4 GB on an M1, less on many phones) can't load; init() fails with this
+      const max = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+      if (size > max)
+        throw new Error(
+          `A ${gbs(size)} tensor: this GPU's buffers hold at most ${gbs(max)}${quant ? "" : ". Try 8 or 4 bits"}`,
+        );
+      return mk.buf(Math.ceil(size / 16) * 16 || 16);
+    },
     gpu_write: (b: number, off: number, p: number, n: number) => device.queue.writeBuffer(bufs[b]!, off, u8(p, n)),
     gpu_upload: (b: number, f: number, off: number, n: number, dst = 0) => files[f]!.uploads!.push({ b, off, n, dst }), // runs after init(): see below
     gpu_convert: (k: number, b: number, f: number, off: number, n: number, dst: number, gb: number, qoff: number) =>
@@ -245,12 +253,15 @@ export async function boot({
   const { instance } = await WebAssembly.instantiate(await (await fetch(wasm)).arrayBuffer(), { host });
   const ex = instance.exports as unknown as Exports;
   mem = ex.memory;
+  // A GPU that runs out of memory says so here (a discrete one; a Mac's swaps instead), not as wrong tokens later
+  device.pushErrorScope("out-of-memory");
   try {
     // ponytail: WebGPU tells nothing of GPU memory, so the KV cache gets a quarter of the largest buffer allowed (1 GB
     // on an M1); a real figure if browsers ever give one
     const sg = device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0;
     ctx = ex.init(ctx, quant, sg, device.limits.maxBufferSize / 4);
   } catch (e) {
+    device.destroy();
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
   // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
@@ -304,6 +315,10 @@ export async function boot({
   for (const n of ["config.json", "generation_config.json", "tokenizer_config.json"])
     meta[n] = named(n) && JSON.parse(textOf(n) as string);
   await device.queue.onSubmittedWorkDone();
+  if (await device.popErrorScope()) {
+    device.destroy();
+    throw new Error(`Not enough GPU memory for ${model}${quant ? ` at ${quant}-bit` : ""}`);
+  }
 
   const out = () => u8(ex.out_ptr(), ex.out_len()).slice();
   const put = (text: string) => {
@@ -616,6 +631,7 @@ async function unpack(blob: Blob) {
 }
 
 const r2 = (x: number) => Math.round(x * 100) / 100;
+const gbs = (n: number) => `${r2(n / 1e9)} GB`;
 
 function pad4(a: Uint8Array<ArrayBuffer>) {
   const p = new Uint8Array(Math.ceil(a.length / 4) * 4);

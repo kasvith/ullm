@@ -10,7 +10,6 @@ import { Storage } from "./Storage.tsx";
 // a causal LM, not gated (the /hf mirror has no token), plain float safetensors. Searches also list the rest, with why.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
-const MAX_GB = 8; // on the GPU: ponytail, what a browser tab can hold today
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes per file byte, for 16-bit files
 
 type Row = { id: string; gb: number; why: string };
@@ -19,7 +18,9 @@ type HfModel = { id: string; gated?: unknown; config?: Config; safetensors?: { p
 const found = new Map<string, Promise<Row[] | string>>(); // query -> rows, or an error message
 
 // why a repo can't load here, or ""
-const reason = (c: Config, gb: number, quant: number, gated?: unknown, packed?: string) =>
+// (no size limit: WebGPU tells nothing of GPU memory, and other machines have more than this one. One that doesn't fit
+// fails to load, says why, or on a Mac swaps.)
+const reason = (c: Config, gated?: unknown, packed?: string) =>
   gated
     ? "needs a Hugging Face login"
     : !c.model_type
@@ -30,24 +31,22 @@ const reason = (c: Config, gb: number, quant: number, gated?: unknown, packed?: 
           ? "not a text generator"
           : packed
             ? `quantized (${packed})`
-            : gb * ON_GPU[quant]! > MAX_GB
-              ? "too big for a browser tab"
-              : "";
+            : "";
 
 // Models that load without a download: in the dev server's HF mirror, or (a build) in this browser's cache
-let local: Promise<Row[]> | undefined; // once per page (a quant change reloads it)
-const downloaded = (quant: number): Promise<Row[]> =>
+let local: Promise<Row[]> | undefined; // once per page
+const downloaded = (): Promise<Row[]> =>
   (local ??= (import.meta.env.DEV ? fetch("/hf/downloaded.json").then((r) => r.json()) : cachedModels())
     .then((ms: { id: string; gb: number; config: Config }[]) =>
       ms
-        .map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config, m.gb, quant) }))
+        .map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config) }))
         .toSorted((a, b) => +!!a.why - +!!b.why || a.id.localeCompare(b.id)),
     )
     .catch(() => []));
 
-async function catalog(q: string, quant: number): Promise<Row[] | string> {
+async function catalog(q: string): Promise<Row[] | string> {
   const api =
-    `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=text-generation&filter=safetensors&num_parameters=min:0,max:8B&sort=downloads&limit=100` +
+    `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&limit=100` +
     ["config", "safetensors", "gated"].map((f) => `&expand[]=${f}`).join("");
   try {
     const res = await fetch(api);
@@ -56,7 +55,7 @@ async function catalog(q: string, quant: number): Promise<Row[] | string> {
       .map((m) => {
         const p = Object.entries(m.safetensors?.parameters ?? {});
         const gb = p.reduce((a, [t, k]) => a + k * (BYTES[t] ?? 1), 0) / 1e9;
-        return { id: m.id, gb, why: reason(m.config ?? {}, gb, quant, m.gated, p.find(([t]) => !BYTES[t])?.[0]) };
+        return { id: m.id, gb, why: reason(m.config ?? {}, m.gated, p.find(([t]) => !BYTES[t])?.[0]) };
       })
       .filter((r) => r.gb >= 0.05); // < 50 MB: random-weight test fixtures
     return rows.filter((m) => !m.why).concat(q ? rows.filter((m) => m.why) : []);
@@ -112,10 +111,10 @@ export function ModelPicker({
     let stale = false;
     const t = setTimeout(
       async () => {
-        const mine = (await downloaded(quant)).filter((m) => m.id.toLowerCase().includes(query.toLowerCase()));
+        const mine = (await downloaded()).filter((m) => m.id.toLowerCase().includes(query.toLowerCase()));
         if (stale) return;
         if (!found.has(query)) {
-          found.set(query, catalog(query, quant));
+          found.set(query, catalog(query));
           setList({ local: mine, rows: [], note: "Searching Hugging Face…" });
         }
         const r = await found.get(query)!;
@@ -128,16 +127,13 @@ export function ModelPicker({
           setList({
             local: mine,
             rows: r.filter((m) => !ids.has(m.id)),
-            note:
-              r.length || mine.length
-                ? ""
-                : `No text model under 8B parameters with safetensors weights matches "${query}".`,
+            note: r.length || mine.length ? "" : `No text model with safetensors weights matches "${query}".`,
           });
       },
       query ? 200 : 0,
     );
     return () => ((stale = true), clearTimeout(t));
-  }, [q, open, quant]);
+  }, [q, open]);
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);
@@ -185,7 +181,7 @@ export function ModelPicker({
               onValueChange={setQ}
             />
             <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
-              Weight sizes at {quant ? `${quant}-bit` : "16-bit"}. Models under 8B parameters.
+              Weight sizes at {quant ? `${quant}-bit` : "16-bit"}: the GPU memory a model needs.
             </p>
             <CommandList
               id="model-list"
