@@ -7,9 +7,10 @@
 // WG threads (gate/up: 128), LPR lanes per row, 16-byte weight loads; 2D grid past 65535 workgroups. A row's lanes are summed by lanesum (with
 // subgroups: a shuffle butterfly over SEG = LPR lanes, which a subgroup holds as consecutive invocations), then per
 // SEG lanes in the epilogue (without: SEG = 1).
-// AM (lm_head): each workgroup's largest row, as (value bits, index; the last on ties), goes to amax, for argmax.
+// AM (lm_head): each workgroup's largest row, as (value bits, token id; the last on ties), goes to amax, for argmax.
+// Its row r is W's row id(r): the output vocabulary's tokens (lib.rs, keep), in order.
 // consts: ROWS, COLS, CQ (16-byte chunks per row), TQ, WG, LPR, SEG, ADD, GLU, NORM, EPS, AM.
-// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum, amax
+// prelude: PER, dotq, xsc, sw/su (chunk scales of W/U), uw, bias, act, nw, lanesum, amax, id
 @group(0) @binding(0) var<storage, read> W: array<vec4u>;
 @group(0) @binding(1) var<storage, read> x: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
@@ -23,7 +24,7 @@ var<workgroup> am: array<vec2u, WG / LPR>;   // AM: each row's (value bits, inde
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   let lane = t % LPR;
   let r = (wg.x + wg.y * 65535u) * (WG / LPR) + t / LPR;
-  let row = min(r, ROWS - 1u) * CQ; // rows past the end: computed, never written
+  let row = id(min(r, ROWS - 1u)) * CQ; // rows past the end: computed, never written
   var s = vec3f(0.0);
   for (var c0 = 0u; c0 < CQ; c0 += TQ) {
     let tq = min(TQ, CQ - c0);
@@ -55,10 +56,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
         for (var g = 0u; g < WG / SEG; g++) { ss += red[g].z; } // every thread's share of x
         v *= inverseSqrt(ss / f32(COLS) + EPS);
       }
-      if (GLU) { out = act(v.x) * v.y; } else if (ADD) { out = y[r] + (v.x + bias(r)); } else { out = act(v.x + bias(r)); }
+      if (GLU) { out = act(v.x) * v.y; } else if (ADD) { out = y[r] + (v.x + bias(r)); } else { out = act(v.x + bias(id(r))); }
       y[r] = out;
     }
-    if (AM) { am[t / LPR] = vec2u(bitcast<u32>(out), r); }
+    if (AM) { am[t / LPR] = vec2u(bitcast<u32>(out), id(r)); }
   }
   if (AM) {
     workgroupBarrier();

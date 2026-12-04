@@ -11,7 +11,7 @@ pub struct Tok {
     pub vocab: Vec<Vec<u8>>,                 // id -> decoded bytes
     ids: HashMap<Vec<u8>, u32>,              // encoding key -> id (byte-level: raw bytes, sp: utf-8 with ' ' for ▁)
     merges: HashMap<(u32, u32), (u32, u32)>, // (a, b) -> (rank, merged id)
-    special: Vec<(String, u32, bool, bool)>, // added tokens: text, id, lstrip, rstrip (they eat the whitespace there)
+    pub special: Vec<(String, u32, bool, bool)>, // added tokens: text, id, lstrip, rstrip (they eat the whitespace there)
     byte_id: [u32; 256], // byte-level: single-byte token; sp: <0xNN>. u32::MAX = absent (dropped)
     splits: Vec<String>, // regex pre-tokenizers, applied in order (Isolated)
     sp: bool,

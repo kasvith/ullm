@@ -7,7 +7,8 @@
 // the same model and precision, kept in bench.json (gitignored; --base <a saved one>: against that instead).
 // --profile: per-kernel GPU ms (host.ts's profile()) of decode (short, 1500 and 4096 deep), of prefill's last chunk
 // (at 1500 and 4096) and of a follow-up's 16 tokens.
-//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
+// --vocab <n>: boot()'s output vocabulary pruned to n.
+//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile] [--vocab <n>]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
 import { boot } from "../host/host.ts";
@@ -27,11 +28,12 @@ const DEEP = 1500,
 const args = process.argv.slice(2),
   profile = args.includes("--profile"),
   bi = args.indexOf("--base"),
+  vocab = args.includes("--vocab") ? +args[args.indexOf("--vocab") + 1]! : 0,
   last = await Bun.file(`${root}/bench.json`)
     .json()
     .catch(() => ({})),
   base = bi < 0 ? last : await Bun.file(args[bi + 1]!).json(),
-  pos = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1)),
+  pos = args.filter((a, i) => !a.startsWith("--") && !["--base", "--vocab"].includes(args[i - 1]!)),
   q = pos.find((a) => /^[048]$/.test(a)),
   want = pos.find((a) => a !== q);
 let runs = RUNS.filter(([m, b]) => (!want || m.includes(want)) && (q == null || b === +q));
@@ -49,7 +51,7 @@ for (const [model, quant] of runs) {
     rep = (n: number) => Array.from({ length: n }, (_, i) => long[i % long.length]!),
     deep = rep(DEEP);
   let t = now();
-  const llm = await boot({ ...local(model), quant });
+  const llm = await boot({ ...local(model), quant, vocab });
   const load = (now() - t) / 1e3;
   // prefill: a fresh context up to its first token; decode: 64 more
   const prefill = async (ids: number[]) => {
