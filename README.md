@@ -5,7 +5,8 @@ By [Kasun Vithanage](https://kasvith.me). Live at [ullm.kasvith.me](https://ullm
 LLM inference in the browser: a Rust runtime compiled to WebAssembly that drives WebGPU directly.
 The JavaScript host is a thin syscall layer (files, GPU buffers and kernels, regex); the model code,
 tokenizer and sampler live in wasm. Models load straight from Hugging Face safetensors, once: the
-browser keeps them. Weights can be stored as 8-bit or 4-bit integers, quantized on the GPU as they load.
+browser keeps them. Weights can be stored as 8-bit or 4-bit integers, quantized on the GPU as they load;
+the browser then keeps those instead (in OPFS), and later loads skip the download and the quantizing.
 
 A conversation can be saved to a file of a few MB (its tokens, the KV cache rows in use, the sampler's
 state) and resumed in another tab or worker: the model loads as usual, the conversation picks up where it was.

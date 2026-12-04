@@ -3,6 +3,7 @@
 // Snapshots: what init() makes of a model is the same every time, so a snapshot is just the context on top of it: the
 // tokens, the sampler's rng, and the KV cache rows in use (MBs, not the GBs of weights). boot({ snap }) loads the
 // model as usual, then puts those back.
+// That sameness also lets a model quantized once load as the GPU held it: its weight buffers kept in OPFS (keep()).
 const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const SMALL = [
   "config.json",
@@ -64,7 +65,14 @@ type Exports = {
 // file bytes [off, off + n) -> buffer b at dst; with k: through kernel k instead, a 64 MB piece at a time (quant.wgsl:
 // dst is then the first group, gb file bytes per group, qoff where the scales start)
 type Upload = { b: number; off: number; n: number; dst: number; k?: number; gb?: number; qoff?: number };
-type File = { name: string; bytes: Uint8Array; s?: Stream; uploads?: Upload[]; size?: number; rev?: string };
+type File = {
+  name: string;
+  bytes: Uint8Array<ArrayBuffer>;
+  s?: Stream;
+  uploads?: Upload[];
+  size?: number;
+  rev?: string;
+};
 type SnapHead = {
   ullm: 2;
   model: string;
@@ -112,16 +120,22 @@ export async function boot({
   const S = snap && (await unpack(snap));
   if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
   let base = /^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`;
-  // a resume loads the weights it was saved with: from main while main is still that commit (so, usually, from the
-  // cache), else from that commit
-  if (S?.rev && (await cached(`${base}/config.json`)).headers.get("x-repo-commit") !== S.rev)
-    base = base.replace(/main$/, S.rev);
+  const main = async () => (await cached(`${base}/config.json`)).headers.get("x-repo-commit") ?? undefined;
+  // Weights quantized before, at this commit (a resume's own, else main's, as the cache says), are kept in OPFS: their
+  // file table runs init(), and if it asks for them as they were made (recipe, below), they load from there. Not at
+  // 16 bits: there the files are what the GPU holds, and the cache keeps them. Without OPFS (or off https): neither.
+  const pin = quant && navigator.storage && crypto.subtle ? (S ? S.rev : await main()) : undefined;
+  const entry = pin && [encodeURIComponent(model), pin, quant].join(" ");
   // progress: weights bytes as they arrive, so a download shows from its first MB (total: once every shard has answered)
   let done = 0,
     total = 0;
-  const files = await fetchModel(base, (n) => onProgress("weights", (done += n), total));
+  const tick = (n: number) => onProgress("weights", (done += n), total);
+  const store = entry ? await kept(entry, tick) : undefined;
+  // a resume loads the weights it was saved with: from main while main is still that commit (so, usually, from the
+  // cache), else from that commit
+  if (!store && S?.rev && (await main()) !== S.rev) base = base.replace(/main$/, S.rev);
+  const files = store?.files ?? (await fetchModel(base, tick));
   const rev = files.find((f) => f.name === "config.json")!.rev;
-  total = files.reduce((a, f) => a + (f.size ?? 0), 0);
   const named = (n: string) => files.find((f) => f.name === n);
 
   let mem: WebAssembly.Memory, panic: string | undefined;
@@ -134,6 +148,7 @@ export async function boot({
     codes: string[] = [],
     binds: Bind[] = [],
     regex: Record<string, RegExp> = {};
+  let writes: [number, number, Uint8Array<ArrayBuffer>][] | undefined = entry ? [] : undefined; // init()'s, for the recipe
   const u8 = (p: number, n: number) => new Uint8Array(mem.buffer, p, n);
   const u32 = (p: number, n: number) => new Uint32Array(mem.buffer, p, n);
   const str = (p: number, n: number) => dec.decode(u8(p, n));
@@ -200,7 +215,10 @@ export async function boot({
         );
       return mk.buf(Math.ceil(size / 16) * 16 || 16);
     },
-    gpu_write: (b: number, off: number, p: number, n: number) => device.queue.writeBuffer(bufs[b]!, off, u8(p, n)),
+    gpu_write: (b: number, off: number, p: number, n: number) => {
+      writes?.push([b, off, u8(p, n).slice()]);
+      device.queue.writeBuffer(bufs[b]!, off, u8(p, n));
+    },
     gpu_upload: (b: number, f: number, off: number, n: number, dst = 0) => files[f]!.uploads!.push({ b, off, n, dst }), // runs after init(): see below
     gpu_convert: (k: number, b: number, f: number, off: number, n: number, dst: number, gb: number, qoff: number) =>
       files[f]!.uploads!.push({ b, off, n, dst, k, gb, qoff }),
@@ -264,7 +282,40 @@ export async function boot({
     device.destroy();
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
   }
-  // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers
+  // The weights' recipe: how init() asked for their bytes. Each upload and conversion (with the conversion kernel's
+  // WGSL, its constants included), the sizes of the buffers they fill (not all of init()'s: the KV cache's follow ctx),
+  // any other write into those, and the host's part (HOST). Kept weights load only for the same recipe, so a runtime
+  // that lays them out the same keeps them; another loads the shards (from the commit the table came from) and replaces
+  // them.
+  const ws = [...new Set(files.flatMap((f) => f.uploads ?? []).map((u) => u.b))].toSorted((a, b) => a - b);
+  const ups = files
+    .filter((f) => f.uploads?.length)
+    .toSorted((a, b) => (a.name < b.name ? -1 : 1))
+    .map((f) => [
+      f.name,
+      f.uploads!.map((u) => [u.b, u.off, u.n, u.dst, u.k == null ? null : codes[u.k], u.gb, u.qoff]),
+    ]);
+  const recipe =
+    entry &&
+    hex(
+      await crypto.subtle.digest(
+        "SHA-256",
+        await new Blob([
+          JSON.stringify([HOST, ws.map((b) => [b, bufs[b]!.size]), ups]),
+          ...writes!.filter(([b]) => ws.includes(b)).flatMap(([b, off, d]) => [`${b} ${off}`, d]),
+        ]).arrayBuffer(),
+      ),
+    );
+  writes = undefined;
+  const hit = !!store && store.recipe === recipe;
+  if (hit) files.push(store.weights);
+  else if (store) {
+    base = base.replace(/main$/, pin!);
+    for (const f of files) if (f.name.endsWith(".safetensors")) Object.assign(f, await open(`${base}/${f.name}`, tick));
+  }
+  total = files.reduce((a, f) => a + (f.size ?? 0), 0);
+  // init() queued every tensor upload; now stream each shard once, front to back, straight into GPU buffers (kept
+  // weights: the one file that streams, its uploads the buffers back to back)
   await Promise.all(
     files
       .filter((f) => f.s)
@@ -378,7 +429,11 @@ export async function boot({
   async function snapshot(app: unknown = null) {
     await Promise.all(reads);
     const parts: Blob[] = [];
-    for (const [b, n] of kv()) parts.push(await readBuf(bufs[b]!, n));
+    for (const [b, n] of kv()) {
+      const rows: Uint8Array<ArrayBuffer>[] = [];
+      await readBuf(bufs[b]!, n, (p) => rows.push(p));
+      parts.push(new Blob(rows));
+    }
     const head: SnapHead = {
       ullm: 2,
       model,
@@ -395,24 +450,65 @@ export async function boot({
     n.setBigUint64(0, BigInt(h.length), true);
     return new Blob([n, h, ...parts]);
   }
-  async function readBuf(b: GPUBuffer, size: number) {
-    if (!size) return new Blob([]);
+  // a GPU buffer's first `size` bytes, a 64 MB piece at a time, each to() before the next is read
+  async function readBuf(b: GPUBuffer, size: number, to: (piece: Uint8Array<ArrayBuffer>) => unknown) {
+    if (!size) return;
     const st = device.createBuffer({
       size: Math.min(size, CHUNK),
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    for (let at = 0; at < size; at += st.size) {
-      const n = Math.min(st.size, size - at),
+    for (let i = 0; i < size; i += st.size) {
+      const n = Math.min(st.size, size - i),
         e = device.createCommandEncoder();
-      e.copyBufferToBuffer(b, at, st, 0, n);
+      e.copyBufferToBuffer(b, i, st, 0, n);
       device.queue.submit([e.finish()]);
       await st.mapAsync(GPUMapMode.READ, 0, n);
-      chunks.push(new Uint8Array(st.getMappedRange(0, n)).slice());
+      const piece = new Uint8Array(st.getMappedRange(0, n)).slice();
       st.unmap();
+      await to(piece);
     }
     st.destroy();
-    return new Blob(chunks);
+  }
+
+  // A first load at 8 or 4 bits (for this recipe): the weights, as the GPU now holds them, go to OPFS for the next load
+  // (data, then head.json: a store without its head is never read). Then the store of another recipe it replaces goes,
+  // and so do the files they came from, from the cache, all but config.json (which commit main is). The model runs
+  // meanwhile. A store that fails (quota, the device destroyed) is removed; the files, and any older store, stay.
+  // ponytail: two open tabs whose runtimes' recipes differ replace each other's store on every load
+  async function keep() {
+    const k = `${entry} ${recipe}`;
+    const head: Head = {
+      rev: rev!,
+      size: total,
+      config: meta["config.json"],
+      files: files.map((f) => [f.name, f.bytes.length]),
+      bufs: ws.map((b) => [b, bufs[b]!.size]),
+    };
+    let w: FileSystemWritableFileStream | undefined; // the file being written
+    try {
+      const d = await (await opfs()).getDirectoryHandle(k, { create: true }),
+        create = async (f: string) => (w = await (await d.getFileHandle(f, { create: true })).createWritable());
+      const data = await create("data");
+      for (const f of files) await data.write(f.bytes);
+      for (const b of ws) await readBuf(bufs[b]!, bufs[b]!.size, (p) => data.write(p));
+      await data.close();
+      const h = await create("head.json");
+      await h.write(JSON.stringify(head));
+      await h.close();
+    } catch (e) {
+      await w?.abort().catch(() => {});
+      await opfs()
+        .then((d) => d.removeEntry(k, { recursive: true }))
+        .catch(() => {});
+      return console.warn(`ullm: weights not kept: ${(e as Error).message}`);
+    }
+    console.log(`ullm: kept ${model} at ${quant} bits (${gbs(head.bufs.reduce((a, [, n]) => a + n, 0))})`);
+    for (const e of await stored()) if (e.name.startsWith(`${entry} `) && e.name !== k) await e.drop();
+    if (!self.caches || !(await caches.has(CACHE))) return;
+    await Promise.all(puts);
+    const c = await caches.open(CACHE);
+    for (const r of await c.keys())
+      if (r.url.startsWith(`${base}/`) && !r.url.endsWith("/config.json")) await c.delete(r);
   }
 
   // Dev tool: GPU time of one token, and what each kernel costs in it (the token re-timed without that kernel's
@@ -489,11 +585,12 @@ export async function boot({
 
   // what the page shows of the model: its parameters (from the safetensors headers), and the GPU memory it holds
   const params = files.reduce((a, f) => {
-    if (!f.s) return a;
+    if (!f.name.endsWith(".safetensors")) return a;
     const head = JSON.parse(dec.decode(f.bytes.subarray(8))) as Record<string, { shape?: number[] }>;
     return a + Object.values(head).reduce((n, t) => n + (t.shape?.reduce((x, y) => x * y, 1) ?? 0), 0);
   }, 0);
   const gpuBytes = bufs.reduce((a, b) => a + b.size, 0); // weights, KV cache and scratch
+  if (recipe && !hit) void keep();
 
   return {
     generate,
@@ -516,7 +613,9 @@ export async function boot({
 
 // Files from huggingface.co stay in the browser's Cache API: a model downloads once. (A dev server's mirror caches
 // on disk itself.) A download that doesn't finish caches nothing; one the quota can't hold is just not cached.
+// Quantized weights stay in OPFS instead (keep(), in boot), and their files leave the cache.
 const CACHE = "ullm-hf";
+const puts: Promise<unknown>[] = []; // cache writes, finished or not
 async function cached(url: string) {
   if (!url.startsWith("https://huggingface.co/") || !self.caches) return fetch(url);
   const c = await caches.open(CACHE),
@@ -525,16 +624,80 @@ async function cached(url: string) {
   const r = await fetch(url);
   if (!r.ok || !r.body) return r;
   const [a, b] = r.body.tee();
-  c.put(url, new Response(b, { headers: r.headers })).catch(() => {});
+  puts.push(c.put(url, new Response(b, { headers: r.headers })).catch(() => {}));
   return new Response(a, { headers: r.headers });
 }
 
-/** Models whose files are all in the browser's cache, at some commit: they load without a download. */
+// OPFS: ullm/<model id, %-encoded> <commit> <quant> <recipe>/{data, head.json}. data: each file of the model's table
+// (the small files, the shards' headers), then each weight buffer, back to back, as head.json lists them.
+const HOST = 1; // the host's part of a recipe: how it streams and converts (the upload loop in boot); bump on a change
+const hex = (b: ArrayBuffer) => [...new Uint8Array(b, 0, 8)].map((x) => x.toString(16).padStart(2, "0")).join("");
+type Head = {
+  rev: string;
+  size: number; // the shards' bytes, as downloaded
+  config: Record<string, any>;
+  files: [string, number][]; // name, bytes
+  bufs: [number, number][]; // buffer handle, bytes
+};
+const opfs = async () => (await navigator.storage.getDirectory()).getDirectoryHandle("ullm", { create: true });
+const headOf = (d: FileSystemDirectoryHandle): Promise<Head | undefined> =>
+  d.getFileHandle("head.json").then(
+    async (h) => JSON.parse(await (await h.getFile()).text()),
+    () => undefined,
+  );
+// the kept weights: complete (head) or not
+async function stored() {
+  try {
+    const dir = await opfs(),
+      out = [];
+    for await (const [name, d] of dir.entries()) {
+      const [id, , quant, recipe] = name.split(" ");
+      out.push({
+        name,
+        id: decodeURIComponent(id!),
+        quant: +quant!,
+        recipe,
+        d: d as FileSystemDirectoryHandle,
+        drop: () => dir.removeEntry(name, { recursive: true }).catch(() => {}),
+      });
+    }
+    return out;
+  } catch {
+    return []; // no OPFS
+  }
+}
+// a model kept at a commit and quant (`at`): its recipe, fetchModel's file table (shards: their headers), and the
+// weights as a file of their own ("") whose uploads put each buffer back. None if not kept (completely).
+async function kept(at: string, tick: (bytes: number) => void) {
+  for (const e of await stored()) {
+    const head = e.name.startsWith(`${at} `) && (await headOf(e.d));
+    if (!head) continue;
+    try {
+      const data = await (await e.d.getFileHandle("data")).getFile(),
+        n = head.files.reduce((a, [, k]) => a + k, 0),
+        table = new Uint8Array(await data.slice(0, n).arrayBuffer());
+      let i = 0;
+      const files: File[] = head.files.map(([f, k]) => ({
+        name: f,
+        bytes: table.subarray(i, (i += k)),
+        uploads: [],
+        rev: head.rev,
+      }));
+      i = 0;
+      const uploads = head.bufs.map(([b, k]) => ({ b, off: (i += k) - k, n: k, dst: 0 }));
+      const s = stream(data.slice(n).stream(), tick),
+        weights: File = { name: "", bytes: table.subarray(0, 0), s, uploads, size: i };
+      return { recipe: e.recipe, files, weights };
+    } catch {}
+  }
+}
+
+/** Models that load without a download: all their files in the browser's cache, at some commit (at: any quant), or
+ * their weights kept quantized (at: those quants). */
 export async function cachedModels() {
-  if (!self.caches) return [];
-  const c = await caches.open(CACHE),
-    out: { id: string; gb: number; config: Record<string, any> }[] = [];
-  for (const { url } of await c.keys()) {
+  const out: { id: string; gb: number; config: Record<string, any>; at: number[] }[] = [];
+  const c = self.caches && (await caches.open(CACHE));
+  for (const { url } of c ? await c.keys() : []) {
     const m = url.match(/^https:\/\/huggingface\.co\/(.+)\/resolve\/[^/]+\/config\.json$/);
     if (!m || out.some((o) => o.id === m[1])) continue;
     const base = url.slice(0, -"/config.json".length),
@@ -548,7 +711,14 @@ export async function cachedModels() {
         id: m[1]!,
         gb: rs.reduce((a, r) => a + +(r!.headers.get("content-length") ?? 0), 0) / 1e9,
         config: await (await c.match(url))!.json(),
+        at: [0, 4, 8],
       });
+  }
+  for (const e of await stored()) {
+    const head = await headOf(e.d),
+      o = out.find((m) => m.id === e.id);
+    if (head && o) o.at.push(e.quant);
+    else if (head) out.push({ id: e.id, gb: head.size / 1e9, config: head.config, at: [e.quant] });
   }
   return out;
 }
@@ -556,22 +726,27 @@ export async function cachedModels() {
 // a cache key's model: https://huggingface.co/<id>/resolve/<commit>/<file>
 const repoOf = (url: string) => url.match(/^https:\/\/huggingface\.co\/(.+?)\/resolve\//)?.[1];
 
-/** What the browser's cache holds per model, in bytes: every file of every commit, finished downloads or not. */
+/** What the browser keeps per model, in bytes: every file of every commit in the cache, finished downloads or not, and
+ * its kept weights, finished or not. */
 export async function cachedBytes() {
-  if (!self.caches || !(await caches.has(CACHE))) return []; // (open() would make it)
-  const c = await caches.open(CACHE),
-    bytes: Record<string, number> = {};
-  for (const k of await c.keys()) {
+  const bytes: Record<string, number> = {},
+    add = (id: string, n: number) => (bytes[id] = (bytes[id] ?? 0) + n);
+  for (const e of await stored())
+    for await (const f of e.d.values()) if (f.kind === "file") add(e.id, (await f.getFile()).size);
+  const c = self.caches && (await caches.has(CACHE)) ? await caches.open(CACHE) : undefined; // (open() would make it)
+  for (const k of c ? await c.keys() : []) {
     const id = repoOf(k.url),
-      r = id && (await c.match(k));
-    if (r) bytes[id!] = (bytes[id!] ?? 0) + +(r.headers.get("content-length") ?? 0);
+      r = id && (await c!.match(k));
+    if (r) add(id!, +(r.headers.get("content-length") ?? 0));
   }
   return Object.entries(bytes).map(([id, n]) => ({ id, bytes: n }));
 }
 
-/** Drop a model's files from the browser's cache. No id: every model, and any other cache of ullm's but the app's own
- * (the service worker's ullm-app-*, which lets the app open offline). A model already on a GPU keeps working. */
+/** Drop a model's files from the browser's cache, and its kept weights. No id: every model, and any other cache of
+ * ullm's but the app's own (the service worker's ullm-app-*, which lets the app open offline). A model already on a
+ * GPU keeps working. */
 export async function uncache(id?: string) {
+  for (const e of await stored()) if (!id || e.id === id) await e.drop();
   if (!self.caches) return;
   if (!id) {
     for (const k of await caches.keys())
@@ -603,18 +778,22 @@ async function fetchModel(base: string, tick: (bytes: number) => void) {
     : ["model.safetensors"];
   await Promise.all(
     shards.map(async (name) => {
-      const r = await get(name);
-      if (!r.ok || !r.body) throw new Error(`${name}: ${r.status}`);
-      const s = stream(r.body, tick);
+      const { s, size } = await open(`${base}/${name}`, tick);
       const n8 = (await s.take(8))!;
       const head = (await s.take(Number(new DataView(n8.buffer).getBigUint64(0, true))))!;
       const bytes = new Uint8Array(8 + head.length);
       bytes.set(n8);
       bytes.set(head, 8);
-      files.push({ name, bytes, s, uploads: [], size: +(r.headers.get("content-length") ?? 0) });
+      files.push({ name, bytes, s, uploads: [], size });
     }),
   );
   return files;
+}
+// a shard as a stream from its start, and its size
+async function open(url: string, tick: (bytes: number) => void) {
+  const r = await cached(url);
+  if (!r.ok || !r.body) throw new Error(`${url.split("/").pop()}: ${r.status}`);
+  return { s: stream(r.body, tick), size: +(r.headers.get("content-length") ?? 0) };
 }
 
 // a snapshot Blob -> its header, with parts[] as lazy Blob slices
