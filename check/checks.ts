@@ -1,7 +1,7 @@
 // checks: one model against its reference, check/refs/<org>__<repo>.json (from check/ref.py): tokenizer cases, the
-// prompt's ids, the chat template, greedy generation and a long multi-chunk prompt, token for token; a prompt's KV
-// cache must come out the same however it was chunked. Then a snapshot mid-generation resumes in a fresh runtime, and
-// its tokens must equal one uninterrupted run.
+// prompt's ids, the chat template, greedy generation and a long multi-chunk prompt, token for token (but for a step
+// the reference nearly tied on: follow()); a prompt's KV cache must come out the same however it was chunked. Then a
+// snapshot mid-generation resumes in a fresh runtime, and its tokens must equal one uninterrupted run.
 // quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
 // teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
 // The library of bun run check:models (models.ts).
@@ -9,7 +9,7 @@ import { local, root } from "./dawn.ts"; // first: before host.ts loads
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type BootOptions, type Runtime } from "../host/host.ts";
 
-type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: string };
+type Gen = { prompt: string; prompt_ids: number[]; gen_ids: number[]; text: string; margin?: number[] };
 type Ref = {
   messages: Message[];
   prompt: string;
@@ -17,6 +17,7 @@ type Ref = {
   toks: [string, number[]][];
   gen_ids: number[];
   text: string | null;
+  margin?: number[];
   long?: Gen;
 };
 export type Result = Record<string, any> & { model: string; pass: boolean };
@@ -25,6 +26,7 @@ export type Result = Record<string, any> & { model: string; pass: boolean };
 // which 4 bits are too few for; Phi-1.5 0.94). A broken one gets near 0.
 const AGREE = { 8: 0.9, 4: 0.5 };
 const DEEP = 1500; // decode speed is also measured this deep into a context
+const TIE = 0.01; // a reference step whose top two logits are this close can go either way (follow())
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
 const undated = (s: string) => s.replace(/Today Date: \d\d \w{3} \d{4}/, "Today Date: -"); // Llama 3's: strftime_now
@@ -56,10 +58,8 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
         if (!n++) first = performance.now();
       }
       const end = performance.now();
-      let k = 0;
-      while (k < ids.length && ids[k] === ref.gen_ids[k]) k++;
-      res.gen_match = `${k}/${ref.gen_ids.length}`; // eos is never emitted by generate(), so it can be one short
-      res.gen_ok = quant ? undefined : k === ref.gen_ids.length || (k === ids.length && k === ref.gen_ids.length - 1);
+      [res.gen_match, res.gen_ok] = await follow(llm, ref, ids, !quant);
+      if (quant) res.gen_ok = undefined;
       res.text = text;
       if (!res.gen_ok) res.want = ref.text;
       res.prefill_ms = Math.round(first - t);
@@ -84,12 +84,8 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
       const ids: number[] = [];
       llm.reset();
       for await (const _ of llm.generate(ref.long.prompt, { temp: 0, max: ref.long.gen_ids.length, ids }));
-      let k = 0;
-      while (k < ids.length && ids[k] === ref.long.gen_ids[k]) k++;
-      res.long_match = `${k}/${ref.long.gen_ids.length}`;
-      res.long_ok =
-        same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids) &&
-        (k === ref.long.gen_ids.length || (k === ids.length && k === ref.long.gen_ids.length - 1));
+      [res.long_match, res.long_ok] = await follow(llm, ref.long, ids, true);
+      res.long_ok &&= same(llm.tokenize(ref.long.prompt), ref.long.prompt_ids);
     }
     if (ref.long) Object.assign(res, await deep(llm, ref.long.prompt_ids));
     Object.assign(res, await snapshotRoundTrip(llm, ref.prompt, opts));
@@ -112,6 +108,34 @@ export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
 /** a result as one line */
 export const row = (r: Result, quant: number) =>
   `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} chunks=${r.chunks_ok}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+
+// Greedy ids, generated after g's prompt, against g's, token for token: ["matched/all", all matched]. A step the
+// reference nearly tied on (its two top logits within TIE: fp32 on a CPU and this runtime's f16 KV cache and sum order
+// round differently) may go the other way (ties: true); then the reference's pick is forced and generation goes on.
+async function follow(
+  llm: Runtime,
+  g: Omit<Gen, "prompt" | "text">,
+  ids: number[],
+  ties: boolean,
+): Promise<[string, boolean]> {
+  const want = g.gen_ids;
+  let at = 0,
+    forced = 0;
+  for (;;) {
+    let k = 0;
+    while (k < ids.length && ids[k] === want[at + k]) k++;
+    at += k;
+    const tied = forced ? ` (${forced} tied)` : "";
+    // eos is never emitted by generate(), so it can be one short
+    if (at === want.length || (k === ids.length && at === want.length - 1))
+      return [`${at}/${want.length}${tied}`, true];
+    if (!ties || !((g.margin?.[at] ?? TIE) < TIE)) return [`${at}/${want.length}${tied}`, false];
+    forced++;
+    at++;
+    ids = [];
+    for await (const _ of llm.generate([...g.prompt_ids, ...want.slice(0, at)], { max: want.length - at, ids }));
+  }
+}
 
 // A prompt's KV is bit for bit the same however it was chunked: whole, or grown a cut at a time, as a chat grows (the
 // last token alone, as a new chat with the same prompt runs it, too). Prefill has a program per chunk size (lib.rs PRE).

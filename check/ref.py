@@ -1,11 +1,40 @@
 # Reference outputs from HF transformers for check.html.
 #   uv run --with torch --with transformers python check/ref.py models/hf/<org>/<repo>
 # Writes check/refs/<org>__<repo>.json: tokenizer cases, chat prompt ids, greedy fp32 continuation, and the same for
-# a long prompt (several of the runtime's 128-token prefill chunks).
-import json, os, sys
+# a long prompt (several of the runtime's 128-token prefill chunks), with each greedy step's margin: its top two
+# logits' difference (checks.ts lets a near tie go either way).
+# A 4-bit AWQ (GEMM) or GPTQ (v1) repo runs dequantized, in memory: each matrix (q - z) * s in fp32, which is exact,
+# as the runtime computes it (no AWQ/GPTQ kernels, which round in fp16, nor their packages needed).
+import glob, json, os, sys
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from safetensors.torch import load_file
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+
+def dequantized(d):
+    cfg = AutoConfig.from_pretrained(d)
+    qc = cfg.quantization_config
+    awq, gs = qc["quant_method"] == "awq", qc["group_size"]
+    assert qc["bits"] == 4 and (qc.get("version") == "gemm" if awq else not qc.get("desc_act")), qc
+    sd = {k: v for f in glob.glob(f"{d}/*.safetensors") for k, v in load_file(f).items()}
+    nib = lambda u, order=range(8): torch.stack([(u >> (4 * i)) & 15 for i in order], -1)  # u32s -> their nibbles
+    for k in [k for k in sd if k.endswith(".qweight")]:
+        b = k[: -len(".qweight")]
+        qw, qz, s = sd.pop(k), sd.pop(f"{b}.qzeros"), sd.pop(f"{b}.scales").float()
+        g = sd.pop(f"{b}.g_idx", torch.arange(s.shape[0] * gs) // gs).long()
+        if awq:  # 8 output columns per u32, packed in the order 0 2 4 6 1 3 5 7: column j is nibble o[j]
+            o = [0, 4, 1, 5, 2, 6, 3, 7]
+            q, z = nib(qw, o).flatten(1), nib(qz, o).flatten(1)  # [in, out], [in / gs, out]
+        else:  # 8 input rows per u32; zeros stored minus one
+            q, z = nib(qw).permute(0, 2, 1).flatten(0, 1), nib(qz).flatten(1) + 1
+        sd[f"{b}.weight"] = ((q - z[g]).float() * s[g]).T.contiguous()
+    del cfg.quantization_config
+    m = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
+    missing, extra = m.load_state_dict({k: v.float() for k, v in sd.items()}, strict=False)
+    assert not extra and all(k == "lm_head.weight" and cfg.tie_word_embeddings for k in missing), (missing, extra)
+    m.tie_weights()
+    return m.eval()
 
 CASES = [
     "Hello world! It's 2026, isn't it?  Spaces\n\n  and\ttabs",
@@ -36,15 +65,21 @@ ids = tok(prompt, add_special_tokens=False).input_ids
 res = {"messages": msgs, "prompt": prompt, "prompt_ids": ids, "toks": [[s, tok(s, add_special_tokens=False).input_ids] for s in CASES]}
 
 if os.path.exists(f"{d}/model.safetensors") or os.path.exists(f"{d}/model.safetensors.index.json"):
-    m = AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32)
-    g = m.generate(torch.tensor([ids]), max_new_tokens=48, do_sample=False, repetition_penalty=1.0)[0, len(ids):]
+    q = "quantization_config" in json.load(open(f"{d}/config.json"))
+    m = dequantized(d) if q else AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32)
+
+    def greedy(ids, n):  # -> new ids, each step's margin
+        o = m.generate(torch.tensor([ids]), max_new_tokens=n, do_sample=False, repetition_penalty=1.0, output_scores=True, return_dict_in_generate=True)
+        return o.sequences[0, len(ids) :], [round(float(v[0] - v[1]), 4) for v in (s[0].topk(2).values for s in o.scores)]
+
+    g, res["margin"] = greedy(ids, 48)
     res["gen_ids"] = g.tolist()
     res["text"] = tok.decode(g, skip_special_tokens=True)
     lm = [{"role": "user", "content": LONG + "\n\nSummarize the passage above in two sentences."}]
     lp = chat(lm)
     li = tok(lp, add_special_tokens=False).input_ids
-    lg = m.generate(torch.tensor([li]), max_new_tokens=16, do_sample=False, repetition_penalty=1.0)[0, len(li):]
-    res["long"] = {"prompt": lp, "prompt_ids": li, "gen_ids": lg.tolist(), "text": tok.decode(lg, skip_special_tokens=True)}
+    lg, lmg = greedy(li, 16)
+    res["long"] = {"prompt": lp, "prompt_ids": li, "gen_ids": lg.tolist(), "text": tok.decode(lg, skip_special_tokens=True), "margin": lmg}
 
 repo = "__".join(d.split("/")[-2:])
 out = os.path.join(os.path.dirname(__file__), "refs", f"{repo}.json")
