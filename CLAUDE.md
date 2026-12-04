@@ -80,8 +80,7 @@ them. A model not there yet downloads on first use in the app, so ask before loa
   the weights as they were made (the recipe: its uploads and conversions, with the conversion kernel's WGSL, and the
   host's `HOST`), reads them instead: no download, no quantizing. So a runtime change that doesn't touch the weights'
   layout keeps them; one that does (quant.wgsl, `init()`'s buffers) replaces them. Bump `HOST` when the upload loop
-  changes. Once stored, the model's files leave the Cache API, all but config.json. Dev keeps them too (the `/hf`
-  mirror is never touched).
+  changes. The model's files stay in the Cache API, so other weights don't download again.
 - Snapshots are the context only: tokens, the sampler's rng, and the KV cache rows in use (a few MB). Resuming loads the
   model as usual, then restores those. A snapshot pins the model's HF commit.
 - `chat.ts` renders the model's own Jinja chat template, matching transformers' `apply_chat_template`. Base models have

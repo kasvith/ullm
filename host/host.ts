@@ -511,11 +511,6 @@ export async function boot({
     }
     console.log(`ullm: kept ${model} at ${quant} bits (${gbs(head.bufs.reduce((a, [, n]) => a + n, 0))})`);
     for (const e of await stored()) if (e.name.startsWith(`${entry} `) && e.name !== k) await e.drop();
-    if (!self.caches || !(await caches.has(CACHE))) return;
-    await Promise.all(puts);
-    const c = await caches.open(CACHE);
-    for (const r of await c.keys())
-      if (r.url.startsWith(`${base}/`) && !r.url.endsWith("/config.json")) await c.delete(r);
   }
 
   // Dev tool: GPU time of one token, and what each kernel costs in it (the token re-timed without that kernel's
@@ -631,9 +626,8 @@ export async function boot({
 
 // Files from huggingface.co stay in the browser's Cache API: a model downloads once. (A dev server's mirror caches
 // on disk itself.) A download that doesn't finish caches nothing; one the quota can't hold is just not cached.
-// Quantized weights stay in OPFS instead (keep(), in boot), and their files leave the cache.
+// Quantized weights stay in OPFS too (keep(), in boot): the files stay, so other weights don't download again.
 const CACHE = "ullm-hf";
-const puts: Promise<unknown>[] = []; // cache writes, finished or not
 async function cached(url: string) {
   if (!url.startsWith("https://huggingface.co/") || !self.caches) return fetch(url);
   const c = await caches.open(CACHE),
@@ -642,7 +636,7 @@ async function cached(url: string) {
   const r = await fetch(url);
   if (!r.ok || !r.body) return r;
   const [a, b] = r.body.tee();
-  puts.push(c.put(url, new Response(b, { headers: r.headers })).catch(() => {}));
+  c.put(url, new Response(b, { headers: r.headers })).catch(() => {});
   return new Response(a, { headers: r.headers });
 }
 
