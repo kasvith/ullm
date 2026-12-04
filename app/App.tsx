@@ -27,6 +27,7 @@ import {
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, NoWebGPU, type Runtime } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sidebar, SidebarContent, SidebarHeader, SidebarProvider, useSidebar } from "@/components/ui/sidebar";
@@ -88,7 +89,7 @@ const stored = (k: string, ok: (v: number) => boolean, d: number) => {
   return ok(v) ? v : d;
 };
 const MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
-const ACTION = "h-10 gap-2 rounded-[9px] pr-4 pl-3 text-xs hover:bg-secondary [&_svg]:size-[18px]"; // New chat, Save, Resume
+const ACTION = "h-10 gap-2 rounded-[9px] pr-4 pl-3 text-xs hover:bg-secondary [&_svg]:size-[18px]"; // New chat, Save, Resume, Settings
 const REPLY = "max-w-[62ch] font-serif text-lg leading-[1.65]";
 const KBD = "h-6 gap-0.5 rounded-md bg-background/10 px-1.5 font-mono text-[11px] text-background/70"; // on the light Send button
 const mb = (n: number) => (n / 1e6).toFixed(0);
@@ -349,9 +350,9 @@ export function App() {
         <FolderOpen />
         Resume
       </Button>
-      <Settings temp={temp} max={max} system={system} />
     </>
   );
+  const settings = <Settings temp={temp} max={max} system={system} />;
 
   return (
     <SidebarProvider defaultOpen={false} style={{ "--sidebar-width": "22rem" } as CSSProperties}>
@@ -447,6 +448,7 @@ export function App() {
                   {/* four across: each icon over its label */}
                   <div className="grid grid-cols-4 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
                     {actions}
+                    {settings}
                   </div>
                   <Weights model={model} quant={quant} pre={pre} disabled={(busy && !failed) || !model} />
                   <Credits className="-my-2" />
@@ -464,7 +466,9 @@ export function App() {
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
           >
             <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
-              {actions}
+              {/* the conversation's actions together, the replies' settings apart */}
+              <ButtonGroup>{actions}</ButtonGroup>
+              {settings}
               <input
                 ref={file}
                 type="file"
