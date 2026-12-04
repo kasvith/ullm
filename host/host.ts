@@ -487,11 +487,21 @@ export async function boot({
     await device.queue.onSubmittedWorkDone();
   }
 
-  // what the page shows of the model: its parameters (from the safetensors headers), and the GPU memory it holds
+  // what the page shows of the model: its parameters (from the safetensors headers), and the GPU memory it holds.
+  // A 4-bit AWQ/GPTQ qweight packs 8 weights in each I32; its scales, zeros and g_idx are not parameters. Nor is a
+  // copy of tied embeddings saved as lm_head.weight.
+  const cfg = meta["config.json"] ?? {},
+    weights = (k: string, n: number) =>
+      cfg.quantization_config && k.endsWith(".qweight")
+        ? 8 * n
+        : (cfg.quantization_config && /\.(qzeros|scales|g_idx)$/.test(k)) ||
+            (cfg.tie_word_embeddings && k === "lm_head.weight")
+          ? 0
+          : n;
   const params = files.reduce((a, f) => {
     if (!f.s) return a;
     const head = JSON.parse(dec.decode(f.bytes.subarray(8))) as Record<string, { shape?: number[] }>;
-    return a + Object.values(head).reduce((n, t) => n + (t.shape?.reduce((x, y) => x * y, 1) ?? 0), 0);
+    return a + Object.entries(head).reduce((n, [k, t]) => n + weights(k, t.shape?.reduce((x, y) => x * y, 1) ?? 0), 0);
   }, 0);
   const gpuBytes = bufs.reduce((a, b) => a + b.size, 0); // weights, KV cache and scratch
 
