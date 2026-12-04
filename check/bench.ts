@@ -8,7 +8,8 @@
 // with main without running it; else this checkout's, in bench.json (gitignored). --base <a saved one>: against that.
 // --profile: per-kernel GPU ms (host.ts's profile()) of decode (short, 1500 and 4096 deep), of prefill's last chunk
 // (at 1500 and 4096) and of a follow-up's 16 tokens.
-//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile]
+// --vocab <n>: boot()'s output vocabulary pruned to n.
+//   bun run bench [model: a substring of RUNS', or any <org>/<repo> with a check/refs file] [0|4|8] [--profile] [--vocab <n>]
 // Dawn here has no GPU process in between, so it runs a little ahead of Chrome. Needs a GPU: not run in CI.
 import { common, local, root } from "./dawn.ts"; // first: before host.ts loads
 import { boot } from "../host/host.ts";
@@ -28,6 +29,7 @@ const DEEP = 1500,
 const args = process.argv.slice(2),
   profile = args.includes("--profile"),
   bi = args.indexOf("--base"),
+  vocab = args.includes("--vocab") ? +args[args.indexOf("--vocab") + 1]! : 0,
   onMain = Bun.spawnSync(["git", "branch", "--show-current"], { cwd: root }).stdout.toString().trim() === "main",
   shared = `${common}/ullm-bench-main.json`,
   file = onMain ? shared : `${root}/bench.json`,
@@ -40,7 +42,7 @@ const args = process.argv.slice(2),
         .json()
         .catch(() => ({})),
   base = bi < 0 ? { ...last, ...main } : await Bun.file(args[bi + 1]!).json(),
-  pos = args.filter((a, i) => !a.startsWith("--") && (bi < 0 || i !== bi + 1)),
+  pos = args.filter((a, i) => !a.startsWith("--") && !["--base", "--vocab"].includes(args[i - 1]!)),
   q = pos.find((a) => /^[048]$/.test(a)),
   want = pos.find((a) => a !== q);
 let runs = RUNS.filter(([m, b]) => (!want || m.includes(want)) && (q == null || b === +q));
@@ -51,14 +53,14 @@ const now = () => performance.now(),
 const results: Record<string, Record<string, any>> = {},
   rows: Record<string, string | number>[] = [];
 for (const [model, quant] of runs) {
-  const key = `${model} ${quant ? `q${quant}` : "16-bit"}`;
+  const key = `${model} ${quant ? `q${quant}` : "16-bit"}${vocab ? ` vocab ${vocab}` : ""}`; // (pruned: never main's plain numbers)
   console.error(key);
   const ref = await Bun.file(`${root}/check/refs/${model.replace("/", "__")}.json`).json();
   const long: number[] = ref.long.prompt_ids,
     rep = (n: number) => Array.from({ length: n }, (_, i) => long[i % long.length]!),
     deep = rep(DEEP);
   let t = now();
-  const llm = await boot({ ...local(model), quant });
+  const llm = await boot({ ...local(model), quant, vocab });
   const load = (now() - t) / 1e3;
   // prefill: a fresh context up to its first token; decode: 64 more
   const prefill = async (ids: number[]) => {

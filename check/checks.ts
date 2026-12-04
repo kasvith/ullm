@@ -4,6 +4,7 @@
 // its tokens must equal one uninterrupted run.
 // quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
 // teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
+// vocab: boot()'s, the output vocabulary pruned; generation then matches only while no pick falls outside it.
 // The library of bun run check:models (models.ts).
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
 import { chatTemplate, type Message } from "../host/chat.ts";
@@ -29,14 +30,14 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const sec = (t: number) => +((performance.now() - t) / 1e3).toFixed(1);
 const undated = (s: string) => s.replace(/Today Date: \d\d \w{3} \d{4}/, "Today Date: -"); // Llama 3's: strftime_now
 
-export async function check(id: string, quant: 0 | 4 | 8): Promise<Result> {
+export async function check(id: string, quant: 0 | 4 | 8, vocab = 0): Promise<Result> {
   const res: Result = { model: id, pass: false },
     opts = local(id);
   let llm: Runtime | undefined;
   try {
     const ref: Ref = await Bun.file(`${root}/check/refs/${id.replace("/", "__")}.json`).json();
     let t = performance.now();
-    llm = await boot({ ...opts, quant });
+    llm = await boot({ ...opts, quant, vocab });
     res.load_s = sec(t);
     res.tok_fail = ref.toks
       .filter(([s, ids]) => !same(llm!.tokenize(s), ids))

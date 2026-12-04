@@ -37,8 +37,12 @@ export type BootOptions = {
   ctx?: number;
   /** store matrices as 8-bit or 4-bit integers (quantized on the GPU while loading); default: as the files have them */
   quant?: 0 | 4 | 8;
+  /** output only token ids below this, and the special tokens past them: decode skips scoring the rest (in byte-level
+   * BPE vocabs, the rarer tokens: most of other scripts'); a reply that wanted one gets the likeliest kept token
+   * instead. Default 0: all */
+  vocab?: number;
   onProgress?: (what: "weights", done: number, total: number) => void;
-  /** a Blob from snapshot(): resumes that runtime (its wasm, model, ctx and quant; those options are then ignored) */
+  /** a Blob from snapshot(): resumes that runtime (its wasm, model, ctx, quant and vocab; those options are then ignored) */
   snap?: Blob;
 };
 export type GenerateOptions = { temp?: number; topK?: number; max?: number; ids?: number[] };
@@ -46,7 +50,7 @@ export type Runtime = Awaited<ReturnType<typeof boot>>;
 
 type Exports = {
   memory: WebAssembly.Memory;
-  init(ctx: number, bits: number, sg: number, budget: number): number;
+  init(ctx: number, bits: number, sg: number, budget: number, vocab: number): number;
   inbuf(n: number): number;
   tokenize(): number;
   prompt(): number;
@@ -79,6 +83,7 @@ type SnapHead = {
   rev?: string; // the commit the weights came from (HF's x-repo-commit); none for a model from elsewhere
   ctx: number;
   quant: number;
+  vocab?: number;
   kv?: "f16"; // the KV rows' type; none: f32 (before f16)
   app: unknown;
   context: number[];
@@ -92,6 +97,7 @@ export async function boot({
   hf = "https://huggingface.co",
   ctx = 0,
   quant = 0,
+  vocab = 0,
   onProgress = () => {},
   snap,
 }: BootOptions) {
@@ -118,7 +124,7 @@ export async function boot({
   device.onuncapturederror = (e) => console.error("gpu:", e.error.message);
 
   const S = snap && (await unpack(snap));
-  if (S) ({ model, ctx, quant } = S as { model: string; ctx: number; quant: 0 | 4 | 8 });
+  if (S) ({ model, ctx, quant, vocab = 0 } = S as { model: string; ctx: number; quant: 0 | 4 | 8; vocab?: number });
   let base = /^(https?:|\/|\.)/.test(model) ? model : `${hf}/${model}/resolve/main`;
   const main = async () => (await cached(`${base}/config.json`)).headers.get("x-repo-commit") ?? undefined;
   // Weights quantized before, at this commit (a resume's own, else main's, as the cache says), are kept in OPFS: their
@@ -277,7 +283,7 @@ export async function boot({
     // ponytail: WebGPU tells nothing of GPU memory, so the KV cache gets a quarter of the largest buffer allowed (1 GB
     // on an M1); a real figure if browsers ever give one
     const sg = device.features.has("subgroups") ? (adapter.info.subgroupMinSize ?? 0) : 0;
-    ctx = ex.init(ctx, quant, sg, device.limits.maxBufferSize / 4);
+    ctx = ex.init(ctx, quant, sg, device.limits.maxBufferSize / 4, vocab);
   } catch (e) {
     device.destroy();
     throw new Error(panic ?? (e as Error).message, { cause: e }); // e.g. "model_type gemma2 not supported yet"
@@ -440,6 +446,7 @@ export async function boot({
       rev,
       ctx,
       quant,
+      vocab,
       kv: "f16",
       app,
       context: words(ex.save()),
@@ -604,6 +611,7 @@ export async function boot({
     device,
     model,
     quant,
+    vocab,
     ctx, // context length, in tokens
     params,
     gpuBytes,

@@ -149,7 +149,9 @@ struct Rt {
     pre: [Vec<[u32; 4]>; PRE.len()], // prefill: the same for a chunk of up to PRE[i].0 prompt tokens
     params: u32,         // [pos0, n, n tokens]: decode n = 1
     logits_buf: u32,
-    logits: Vec<f32>,
+    logits: Vec<f32>, // of the output vocabulary's rows: row r is token r, or past `keep` token r + skip
+    keep: u32,
+    skip: u32,
     best_buf: u32, // argmax of the logits, computed on the GPU
     best: [u32; 2], // its readbacks: sample() takes best[cur]; a step run ahead reads into the other
     cur: usize,
@@ -185,7 +187,7 @@ fn mv_head(w: &W, up: Option<W>, act: &str, bias: Option<W>, norm: Option<(W, f3
     assert!(cols % per == 0, "matvec: {cols} columns, not a multiple of {per}");
     assert!(up.is_none() || bias.is_none(), "matvec: a gate/up pair with a bias");
     assert!(up.is_none() || !act.is_empty(), "matvec: a gate/up pair without an activation");
-    assert!(w.groups == 0 || w.groups == rows * cols / per, "matvec: {rows}x{cols}, but {} groups", w.groups);
+    assert!(w.groups == 0 || w.groups >= rows * cols / per, "matvec: {rows}x{cols}, but {} groups", w.groups); // lm_head: some of its rows
     let mut head = format!(
         "const ROWS = {rows}u; const COLS = {cols}u; const CQ = {}u; const QOFF = {}u; const ADD = {add}; const GLU = {}; const NORM = {};\n{}\n{unq}\nfn sw(k: u32) -> f32 {{ return {}; }}\n",
         cols / per,
@@ -259,16 +261,22 @@ impl Rt {
     }
     // decode: y[r] (+)= W[r,:]·x + bias[r]. up (gate/up pair): y[r] = act(W[r,:]·x) * (up[r,:]·x); else act: y[r] =
     // act(W[r,:]·x + bias[r]). norm: x is RMS-normalized first, inside the matvec (see matvec.wgsl): no dispatch of
-    // its own to wait for. am (lm_head): each workgroup's largest row and its index go there, for argmax.
+    // its own to wait for. am (lm_head): each workgroup's largest row and its token id go there, for argmax; its rows
+    // are the output vocabulary's (keep, skip).
     #[allow(clippy::too_many_arguments)]
     fn matvec(&mut self, w: W, up: Option<W>, act: bool, bias: Option<W>, norm: Option<(W, f32)>, x: u32, y: u32, rows: u32, cols: u32, add: bool, am: Option<u32>) {
         let (mut head, mut extra) = mv_head(&w, up, if act { self.act } else { "" }, bias, norm, rows, cols, add, 3);
         head += &match am {
             Some(b) => {
                 extra.push(b);
-                format!("const AM = true;\n@group(0) @binding({}) var<storage, read_write> M: array<vec2u>;\nfn amax(i: u32, v: vec2u) {{ M[i] = v; }}\n", 2 + extra.len())
+                format!(
+                    "const AM = true;\n@group(0) @binding({}) var<storage, read_write> M: array<vec2u>;\nfn amax(i: u32, v: vec2u) {{ M[i] = v; }}\nfn id(r: u32) -> u32 {{ return select(r, r + {}u, r >= {}u); }}\n",
+                    2 + extra.len(),
+                    self.skip,
+                    self.keep
+                )
             }
-            None => "const AM = false;\nfn amax(i: u32, v: vec2u) {}\n".into(),
+            None => "const AM = false;\nfn amax(i: u32, v: vec2u) {}\nfn id(r: u32) -> u32 { return r; }\n".into(),
         };
         // Lanes per row: measured on Qwen2.5-0.5B and Llama-3.2-1B, M1 Pro, q4/q8/bf16: 8 beat 16 and 32. A row per
         // thread: with x in workgroup memory, 2 rows sharing a thread's x loads no longer pay for the workgroups they
@@ -381,9 +389,9 @@ fn rope_table(cfg: &J, rd: u32, ctx: u32) -> Vec<f32> {
 }
 
 /// ctx: context length in tokens; 0: as long as a KV cache within `budget` bytes allows (at least 2048), up to what
-/// the model takes. Returns the ctx it got.
+/// the model takes. keep: outputs only ids below it, and the special tokens past it (0: all). Returns the ctx it got.
 #[unsafe(no_mangle)]
-pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
+pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> u32 {
     std::panic::set_hook(Box::new(|i| log(&format!("panic: {i}"))));
 
     let cfg = read_json("config.json").expect("config.json missing");
@@ -530,6 +538,17 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
 
     let head_name = if tensors.contains_key("lm_head.weight") { "lm_head.weight" } else { embed_name };
     let vocab = tensors[head_name].shape[0];
+    // The output vocabulary (keep): ids below keep, then the block of added tokens and eos past it, which byte-level
+    // BPE vocabs keep at the end (or the start). Those number the rest in merge order, about frequency order: lm_head
+    // (decode's largest matvec) scores only these rows, and the rest are never picked. Row r is token r, or past keep
+    // token r + skip. Qwen2.5 / Llama 3 q4 decode +20% at keep = 32768 (M1 Pro), but 6-10% of English greedy picks
+    // fall past it there (the rest of the cl100k range, ~100k, holds English whole), and most of other scripts'.
+    let keep = if keep == 0 { vocab } else { keep.min(vocab) };
+    let past = || tok.special.iter().map(|t| t.1).chain(eos.iter().copied()).filter(|&i| i >= keep && i < vocab);
+    let (skip, rows) = match (past().min(), past().max()) {
+        (Some(lo), Some(hi)) => (lo - keep, keep + hi - lo + 1),
+        _ => (0, keep),
+    };
 
     let cs = rope_table(&cfg, rd, ctx);
     let rope_tab = buf(cs.len() as u32 * 4);
@@ -541,8 +560,10 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
         prog: Vec::new(),
         pre: Default::default(),
         params: buf((2 + CHUNK) * 4),
-        logits_buf: buf(vocab * 4),
-        logits: vec![0.0; vocab as usize],
+        logits_buf: buf(rows * 4),
+        logits: vec![0.0; rows as usize],
+        keep,
+        skip,
         best_buf: buf(4),
         best: [0; 2],
         cur: 0,
@@ -703,11 +724,11 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     norm(&mut r, w(&format!("{fin}.weight")), get(&format!("{fin}.bias")), x, xn, false);
     let head = if head_name == embed_name { embed } else { mat(head_name, eb) };
     let head_b = get("lm_head.bias"); // Phi
-    let parts = vocab.div_ceil(32); // lm_head's workgroups (matvec: 32 rows each), each leaving its largest row
+    let parts = rows.div_ceil(32); // lm_head's workgroups (matvec: 32 rows each), each leaving its largest row
     let am = buf(parts * 8);
     // the final norm stays a dispatch: fused, each of lm_head's ~5k workgroups norms x again (Qwen2.5-0.5B q4: lm_head
     // 0.85 -> 0.95 GPU ms per token, for the norm's 0.03)
-    r.matvec(head, None, false, head_b, None, xn, r.logits_buf, vocab, d, false, Some(am));
+    r.matvec(head, None, false, head_b, None, xn, r.logits_buf, rows, d, false, Some(am));
     let k_argmax = r.kernel(include_str!("wgsl/argmax.wgsl"), &format!("const N = {parts}u;"));
     r.op(k_argmax, &[am, r.best_buf], 1, 1);
     let tail = r.prog[tail..].to_vec(); // final norm, lm_head, argmax: prefill's last token goes through them too
@@ -716,7 +737,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64) -> u32 {
     }
 
     log(&format!(
-        "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab} ctx={ctx} {} | {} kernels, {} dispatches/token, {} per prefill chunk",
+        "ullm: {mt} {layers}L d={d} heads={nh}/{nkv}x{hd} ffn={f} vocab={vocab}{} ctx={ctx} {} | {} kernels, {} dispatches/token, {} per prefill chunk",
+        if rows < vocab { format!(" ({rows} out)") } else { String::new() },
         if bits > 0 { format!("q{bits}") } else { mdtype.to_lowercase() },
         r.kernels.len(),
         r.prog.len(),
@@ -903,7 +925,7 @@ pub extern "C" fn sample(temp: f32, top_k: u32) -> i32 {
                 break;
             }
         }
-        pick
+        pick + if pick >= r.keep as usize { r.skip as usize } else { 0 }
     } as u32;
     if r.eos.contains(&id) || r.hist.len() + 1 >= r.ctx {
         return -1;

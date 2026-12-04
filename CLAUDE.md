@@ -14,8 +14,8 @@ bun run check    # oxfmt --check, oxlint, tsc: must be clean before every commit
 bun run fmt      # fix formatting
 bun run build    # dist/: the Cloudflare Worker's static assets, ullm.wasm and sw.js
 bun run verify   # before every runtime commit: check:models at 16-bit, q8 and q4, then bench; fails on a failed check
-bun run check:models [<org>/<repo>] [--quant 8|4]   # the reference checks
-bun run bench [model] [0|4|8] [--profile]           # speed, against main's last run
+bun run check:models [<org>/<repo>] [--quant 8|4] [--vocab <n>]   # the reference checks
+bun run bench [model] [0|4|8] [--profile] [--vocab <n>]           # speed, against main's last run
 ```
 
 The runtime's correctness and speed are checked by scripts, not in a browser: on this Mac's GPU through Dawn (Chrome's
@@ -61,6 +61,9 @@ them. A model not there yet downloads on first use in the app, so ask before loa
   (`Rt::kernel`): dimensions, weight dtype unpacking, activation, bias or LayerNorm. They are not generic kernels with
   uniforms.
 - Greedy decoding reads back only the GPU's argmax.
+- `init()`'s `keep` (boot()'s `vocab`, off by default): lm_head scores only ids below it and the special tokens
+  past them, so the rest are never picked. Byte-level BPE ids are about frequency order; still, English loses words
+  at 32k (6-10% of greedy picks fall outside), and other scripts most of theirs.
 - `tok.rs` implements tokenizer.json (BPE, pre-tokenizers, added tokens). `json.rs` is a minimal JSON parser.
 
 **host/ (TypeScript): the host the wasm runs in.**
