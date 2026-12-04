@@ -23,8 +23,8 @@ type Ref = {
 };
 export type Result = Record<string, any> & { model: string; pass: boolean };
 
-// What a working kernel reaches on the reference models (q8: 1.0; q4: 0.9-1.0 from 0.5B up, 0.63 on SmolLM2-135M,
-// which 4 bits are too few for; Phi-1.5 0.94). A broken one gets near 0.
+// What a working kernel reaches on the reference models (q8: 1.0; q4: 0.94-1.0 from 0.5B up, 0.83 on SmolLM2-135M,
+// which 4 bits are too few for). A broken one gets near 0.
 const AGREE = { 8: 0.9, 4: 0.5 };
 const DEEP = 1500; // decode speed is also measured this deep into a context
 const TIE = 0.01; // a reference step whose top two logits are this close can go either way (follow())

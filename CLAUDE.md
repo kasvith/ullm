@@ -57,9 +57,10 @@ them. A model not there yet downloads on first use in the app, so ask before loa
   engine for tokenizer splits.
 - It exports `init`, `tokenize`, `prompt`, `forward`, `sample`, `save`/`load`/`state` and others.
 - `init()` reads `config.json`, which is where architectures are gated (by `model_type`). It turns the weights into GPU
-  buffers, stored as is or quantized to 8 or 4 bits on the GPU as they load (`quant.wgsl`). A repo published in 4 bits
-  (`quantization_config`: AWQ GEMM or GPTQ, groups of 128) has its matrices repacked as they load (`repack.wgsl`) into
-  Q4Z, our 4-bit layout with a zero point per group; the rest loads as usual.
+  buffers, stored as is or quantized to 8 or 4 bits on the GPU as they load (`quant.wgsl`). At 4 bits, q/k/v and the
+  first 4 and last 3 layers' down_proj stay at 8 (chosen by measurement: they halve q4's error). A repo published in
+  4 bits (`quantization_config`: AWQ GEMM or GPTQ, groups of 128) has its matrices repacked as they load
+  (`repack.wgsl`) into Q4Z, our 4-bit layout with a zero point per group; the rest loads as usual.
 - It then records two programs, each a list of (bind group, workgroup counts) that the host replays: `prog` decodes one
   token, `pre` prefills a chunk of up to `CHUNK` = 128 prompt tokens.
 - Kernels are the WGSL files in `src/wgsl/`, specialized per model by prepending constants and small helper functions

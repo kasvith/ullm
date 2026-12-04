@@ -717,11 +717,16 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
         let name = |s: &str| format!("model.layers.{l}.{s}");
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
         let lm = |s: &str| mat(&name(&format!("{s}.weight")), bits);
+        // At 4 bits, the matrices 4 bits hurt most for their size stay at 8 (eb): q/k/v, and down_proj (fc2) in the
+        // first 4 and last 3 layers. That halves KL(16-bit || q4), teacher-forced over check/refs (SmolLM2-135M,
+        // Qwen2.5-0.5B, Qwen3-0.6B, Llama-3.2-1B: 0.24-0.26 -> 0.11-0.13; q8 0.001), for 9-19% more weight bytes
+        // (Phi-1.5: 0.033 -> 0.017, 26%). The rest of the error is spread over every matrix: no few layers hold it.
+        let ld = |s: &str| mat(&name(&format!("{s}.weight")), if l < 4 || l + 3 >= layers { eb } else { bits });
         let lb = |s: &str| get(&name(&format!("{s}.bias")));
         let (kc, vc) = (buf(ctx * kvd * 2), buf(ctx * kvd * 2));
         r.kv.extend([kc, vc]);
         let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
-        let (qkv_w, qkv_b) = (cat(&proj("weight"), bits).expect("missing q/k/v weights"), cat(&proj("bias"), 0));
+        let (qkv_w, qkv_b) = (cat(&proj("weight"), eb).expect("missing q/k/v weights"), cat(&proj("bias"), 0));
         // RMSNorms are fused into the matvecs; a LayerNorm is a dispatch of its own, into xn (xns), that both branches read
         let ln_in = ln.then(|| (lw("input_layernorm"), lb("input_layernorm")));
         let (n_in, n_post) = if ln { (None, None) } else { (Some((lw("input_layernorm"), eps)), Some((lw("post_attention_layernorm"), eps))) };
@@ -729,8 +734,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
         let (o_w, o_b) = (lm(o), lb(o));
         // MLP: m1 (gate, with up; or fc1, with a bias) -> act -> m2 (down; or fc2, with a bias)
         let (m1, up, m1_b, m2, m2_b) = match ln {
-            true => (lm("mlp.fc1"), None, lb("mlp.fc1"), lm("mlp.fc2"), lb("mlp.fc2")),
-            false => (lm("mlp.gate_proj"), Some(lm("mlp.up_proj")), None, lm("mlp.down_proj"), None),
+            true => (lm("mlp.fc1"), None, lb("mlp.fc1"), ld("mlp.fc2"), lb("mlp.fc2")),
+            false => (lm("mlp.gate_proj"), Some(lm("mlp.up_proj")), None, ld("mlp.down_proj"), None),
         };
         // q/k norm weights (Qwen3), bound from binding `at` on
         let qk = get(&name("self_attn.q_norm.weight")).map(|qn| (qn, lw("self_attn.k_norm")));

@@ -13,7 +13,7 @@ import { Storage } from "./Storage.tsx";
 // list the rest, with why.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
-const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes per file byte, for 16-bit files
+const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.4 }; // GPU bytes per file byte, for 16-bit files
 // Published in 4 bits (AWQ, GPTQ; init() refuses their rarer variants): these load at 4-bit, as they are (their 16-bit
 // embeddings in 8 bits, as at 4-bit), so that is the size shown: 17/32 of a byte per 4-bit weight (with its group's
 // scale and zero point), and per byte of a downloaded repo's file about 0.75.
