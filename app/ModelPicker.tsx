@@ -12,7 +12,7 @@ const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.3 }; // GPU bytes per file byte, for 16-bit files
 
-type Row = { id: string; gb: number; why: string };
+type Row = { id: string; gb: number; why: string; at?: number[] }; // at: the quants it's kept at (none: all)
 type Config = { model_type?: string; architectures?: string[] };
 type HfModel = { id: string; gated?: unknown; config?: Config; safetensors?: { parameters?: Record<string, number> } };
 const found = new Map<string, Promise<Row[] | string>>(); // query -> rows, or an error message
@@ -33,13 +33,14 @@ const reason = (c: Config, gated?: unknown, packed?: string) =>
             ? `quantized (${packed})`
             : "";
 
-// Models that load without a download: in the dev server's HF mirror, or (a build) in this browser's cache
+// Models that load without a download: in the dev server's HF mirror, or (a build) in this browser (its files, or
+// weights kept at some quants)
 let local: Promise<Row[]> | undefined; // once per page
 const downloaded = (): Promise<Row[]> =>
   (local ??= (import.meta.env.DEV ? fetch("/hf/downloaded.json").then((r) => r.json()) : cachedModels())
-    .then((ms: { id: string; gb: number; config: Config }[]) =>
+    .then((ms: { id: string; gb: number; config: Config; at?: number[] }[]) =>
       ms
-        .map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config) }))
+        .map((m) => ({ id: m.id, gb: m.gb, why: reason(m.config), at: m.at }))
         .toSorted((a, b) => +!!a.why - +!!b.why || a.id.localeCompare(b.id)),
     )
     .catch(() => []));
@@ -111,7 +112,9 @@ export function ModelPicker({
     let stale = false;
     const t = setTimeout(
       async () => {
-        const mine = (await downloaded()).filter((m) => m.id.toLowerCase().includes(query.toLowerCase()));
+        const mine = (await downloaded()).filter(
+          (m) => (!m.at || m.at.includes(quant)) && m.id.toLowerCase().includes(query.toLowerCase()),
+        );
         if (stale) return;
         if (!found.has(query)) {
           found.set(query, catalog(query));
@@ -133,7 +136,7 @@ export function ModelPicker({
       query ? 200 : 0,
     );
     return () => ((stale = true), clearTimeout(t));
-  }, [q, open]);
+  }, [q, open, quant]);
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);

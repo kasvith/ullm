@@ -67,6 +67,13 @@ them. A model not there yet downloads on first use in the app, so ask before loa
 - `host.ts`'s `boot()` fetches a repo's files, sets up WebGPU and runs the wasm, then returns the runtime: `generate`,
   `snapshot`, `tokenize`, `reset`, `seed`, `meta`.
 - In production, files from huggingface.co are kept in the Cache API (`ullm-hf`).
+- At 8 or 4 bits, the first load keeps the weights as the GPU holds them in OPFS (`ullm/`, by model, commit and
+  quant), with the small files and the shards' headers. The next load runs init() on those headers and, if it asks for
+  the weights as they were made (the recipe: its uploads and conversions, with the conversion kernel's WGSL, and the
+  host's `HOST`), reads them instead: no download, no quantizing. So a runtime change that doesn't touch the weights'
+  layout keeps them; one that does (quant.wgsl, `init()`'s buffers) replaces them. Bump `HOST` when the upload loop
+  changes. Once stored, the model's files leave the Cache API, all but config.json. Dev keeps them too (the `/hf`
+  mirror is never touched).
 - Snapshots are the context only: tokens, the sampler's rng, and the KV cache rows in use (a few MB). Resuming loads the
   model as usual, then restores those. A snapshot pins the model's HF commit.
 - `chat.ts` renders the model's own Jinja chat template, matching transformers' `apply_chat_template`. Base models have

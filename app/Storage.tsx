@@ -44,8 +44,9 @@ export function Storage({
       <DialogContent className="top-[12vh] translate-y-0 gap-5 rounded-[14px] font-mono text-xs sm:max-w-[560px]">
         <DialogTitle className="font-serif text-xl">Models in this browser</DialogTitle>
         <DialogDescription className="text-xs leading-relaxed">
-          A model downloads once, then loads from here. Delete one to free its space: it downloads again the next time
-          you load it. The model on your GPU keeps working until you load another.
+          A model downloads once, then loads from here. At 8 or 4 bits only those weights stay, smaller than the
+          download: other weights download it again. Delete one to free its space: it downloads again the next time you
+          load it. The model on your GPU keeps working until you load another.
         </DialogDescription>
         <ul className="-mx-2 flex min-w-0 flex-col">
           {models.map((m) => (
