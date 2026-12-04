@@ -123,7 +123,7 @@ export function ModelPicker({
   sub?: ReactNode;
   onClear: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!model); // nothing loaded yet: the list is the first thing to do
   const [kept, setKept] = useState(false); // the Storage dialog
   const [q, setQ] = useState("");
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
@@ -177,13 +177,13 @@ export function ModelPicker({
             role="combobox"
             aria-expanded={open}
             aria-controls="model-list"
-            aria-label={`Model: ${model}`}
+            aria-label={model ? `Model: ${model}` : "Choose a model"}
             className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
           >
             <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
               <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
               <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
-                {model.slice(at)}
+                {model.slice(at) || "Choose a model"}
               </span>
               {sub && (
                 <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">{sub}</span>

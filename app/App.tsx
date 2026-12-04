@@ -29,18 +29,17 @@ import { go, ModelPicker } from "./ModelPicker.tsx";
 const md = import("./Markdown.tsx");
 const Markdown = lazy(() => md.then((m) => ({ default: m.Markdown })));
 
-const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
 const REPO = "https://github.com/kasvith/ullm";
 // how weights are stored on the GPU: 8-bit matches the original weights' greedy output on every reference model and
 // is faster; 4-bit is half that again, a little less exact (and too coarse for the smallest models)
 const QUANTS = { 8: "8-bit", 4: "4-bit", 0: "16-bit" } as const;
 type Quant = 0 | 4 | 8;
-// what the URL asks for, and the tokens a reply may use (boot()'s vocab: this browser's choice, kept in localStorage)
+// what the URL asks for (no model: none loads until one is picked), and the tokens a reply may use (boot()'s vocab: this browser's choice, kept in localStorage)
 const wanted = () => {
   const p = new URLSearchParams(location.search),
     q = Number(p.get("quant") ?? 8);
   return {
-    model: p.get("model") ?? DEFAULT_MODEL,
+    model: p.get("model") ?? "",
     quant: (q in QUANTS ? q : 8) as Quant,
     vocab: localStorage.getItem("ullm.vocab") === "common" ? VOCAB : 0,
   };
@@ -55,9 +54,9 @@ const VOCAB_NOTES: Record<number, string> = {
     "Only its 32k commonest: up to a fifth faster with a large vocabulary (Qwen, Llama 3), but rarer words come out as others, even in English. Most other scripts break.",
 };
 const QUANT_NOTES: Record<Quant, string> = {
-  0: "The weights as published: the largest and slowest.",
-  8: "Same output as 16-bit on every model ullm is tested with, at about half the size.",
-  4: "About a third of the size, and the fastest. A little less exact; the smallest models feel it most.",
+  0: "The weights as published: the largest and slowest. Changing it reloads the model.",
+  8: "Same output as 16-bit on every model ullm is tested with, at about half the size. Changing it reloads the model.",
+  4: "About a third of the size, and the fastest. A little less exact; the smallest models feel it most. Changing it reloads the model.",
 };
 // a reply's settings: how varied (temperature), and how long at most
 const LENGTHS = [128, 256, 512, 1024, 2048];
@@ -107,8 +106,8 @@ export function App() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [reply, setReply] = useState<string | null>(null); // the reply being generated
   const [rate, setRate] = useState<number | null>(null); // decode tokens/s of that reply, or of the last one
-  const [busy, setBusy] = useState(true);
-  const [load, setLoad] = useState<Load | null>({ got: 0, total: 0, resuming: false }); // null when idle
+  const [busy, setBusy] = useState(() => !!wanted().model);
+  const [load, setLoad] = useState<Load | null>(() => (wanted().model ? { got: 0, total: 0, resuming: false } : null)); // null when idle
   const [status, setStatus] = useState<Status>({ text: "" }); // the panel's speed line shows it; an error gets a line under the composer
   const [draft, setDraft] = useState("");
   const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, TEMP));
@@ -179,7 +178,7 @@ export function App() {
     setBusy(false);
   }
   // oxlint-disable-next-line react-hooks/exhaustive-deps, react/set-state-in-effect, react/exhaustive-effect-dependencies -- load once, on mount
-  useEffect(() => void start(), []);
+  useEffect(() => void (wanted().model && start()), []);
   const writing = reply != null;
   useEffect(() => {
     if (!writing) return;
@@ -190,9 +189,9 @@ export function App() {
     return () => removeEventListener("keydown", esc);
   }, [writing]);
   // the picker and the weights buttons change the URL; so do back and forward. Mid-load or mid-reply there's no
-  // stopping the GPU, so then the page reloads instead
+  // stopping the GPU, so then the page reloads instead; so does back to no model
   useEffect(() => {
-    const on = () => (busy && !failed ? location.reload() : void start());
+    const on = () => (!wanted().model || (busy && !failed) ? location.reload() : void start());
     addEventListener("popstate", on);
     return () => removeEventListener("popstate", on);
   });
@@ -410,7 +409,7 @@ export function App() {
               quant={quant}
               vocab={vocab}
               pre={pre}
-              disabled={busy && !failed}
+              disabled={(busy && !failed) || !model}
               className="narrow:hidden"
             />
             <Credits className="-my-2 narrow:hidden" />
@@ -434,7 +433,7 @@ export function App() {
                 <div className="grid grid-cols-3 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
                   {actions}
                 </div>
-                <Weights model={model} quant={quant} vocab={vocab} pre={pre} disabled={busy && !failed} />
+                <Weights model={model} quant={quant} vocab={vocab} pre={pre} disabled={(busy && !failed) || !model} />
                 <Credits className="-my-2" />
               </PopoverContent>
             </Popover>
@@ -516,10 +515,10 @@ export function App() {
               <textarea
                 ref={input}
                 rows={1}
-                placeholder="Ask something"
+                placeholder={llm || busy ? "Ask something" : "Choose a model first"}
                 title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
                 aria-label="Message"
-                disabled={busy}
+                disabled={busy || !llm}
                 value={draft}
                 className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
                 onChange={(e) => {
@@ -676,9 +675,11 @@ function Weights({
         />
         {/* every note takes the space of the longest, so the panel, and the lattice above it, keep their height */}
         <Notes
-          notes={{ ...QUANT_NOTES, 1: `Published in 4 bits (${pre?.toUpperCase()}): its weights load as they are.` }}
+          notes={{
+            ...QUANT_NOTES,
+            1: `Published in 4 bits (${pre?.toUpperCase() ?? "AWQ"}): its weights load as they are.`,
+          }}
           value={pre ? 1 : quant}
-          tail={pre ? "" : " Changing it reloads the model."}
         />
       </fieldset>
       <fieldset className="flex min-w-0 flex-col gap-2">
@@ -700,13 +701,12 @@ function Weights({
 }
 
 // the note on the option picked; each takes the space of the longest
-function Notes({ notes, value, tail = "" }: { notes: Record<number, string>; value: number; tail?: string }) {
+function Notes({ notes, value }: { notes: Record<number, string>; value: number }) {
   return (
     <div className="grid">
       {Object.entries(notes).map(([k, n]) => (
         <p key={k} className={cn("[grid-area:1/1] leading-relaxed text-muted-foreground", +k !== value && "invisible")}>
           {n}
-          {tail}
         </p>
       ))}
     </div>
@@ -853,8 +853,9 @@ function Note({ model, failed }: { model: string; failed: string | null }) {
             Everything happens on your GPU, in this tab. Nothing you type leaves it.
           </p>
           <p className="max-w-[46ch] text-lg leading-[1.65] text-soft">
-            Save keeps the conversation, and what the model remembers of it, in a file of a few MB. Resume picks it up
-            again.
+            {model
+              ? "Save keeps the conversation, and what the model remembers of it, in a file of a few MB. Resume picks it up again."
+              : "Choose a model to start. It downloads once; this browser keeps it."}
           </p>
         </>
       )}
