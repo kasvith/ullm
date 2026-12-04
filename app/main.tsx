@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
+import { downloaded } from "./ModelPicker.tsx";
 import "@fontsource-variable/literata/opsz.css";
 import "@fontsource-variable/literata/opsz-italic.css";
 import "@fontsource-variable/martian-mono/standard.css";
@@ -24,6 +25,15 @@ if (vv) {
 
 // offline after one visit (sw.ts). Not under the dev server: it would cache Vite's modules
 if (import.meta.env.PROD) navigator.serviceWorker?.register("/sw.js");
+
+// a bare URL loads the model last loaded here, if this browser still has it at those weights (no download); else
+// App opens the picker
+const last = JSON.parse(localStorage.getItem("ullm.last") ?? "null") as { model: string; quant: number } | null;
+if (last && !new URLSearchParams(location.search).has("model")) {
+  const m = (await downloaded().catch(() => [])).find((d) => d.id === last.model && !d.why);
+  if (m && (!m.at || m.at.includes(last.quant)))
+    history.replaceState(null, "", `?model=${encodeURIComponent(last.model)}&quant=${last.quant}`);
+}
 
 // no StrictMode: it would boot the runtime twice in development
 createRoot(document.getElementById("root")!).render(<App />);

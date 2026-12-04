@@ -192,6 +192,7 @@ export function App() {
     setModel(next.model);
     setQuant(next.quant as Quant);
     setVocab(next.vocab);
+    localStorage.setItem("ullm.last", JSON.stringify({ model: next.model, quant: next.quant })); // main.tsx's
     if (snap) setTurns(next.app?.messages ?? []);
     setLoad(null);
     setRate(null);

@@ -70,7 +70,7 @@ const reason = (c: Config, gated?: unknown, packed?: string) =>
 // Models that load without a download: in the dev server's HF mirror, or (a build) in this browser (its files, or
 // weights kept at some quants)
 let local: Promise<Row[]> | undefined; // once per page
-const downloaded = (): Promise<Row[]> =>
+export const downloaded = (): Promise<Row[]> =>
   (local ??= (import.meta.env.DEV ? fetch("/hf/downloaded.json").then((r) => r.json()) : cachedModels())
     .then((ms: { id: string; gb: number; config: Config; at?: number[] }[]) =>
       ms
