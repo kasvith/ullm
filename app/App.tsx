@@ -13,6 +13,7 @@ import {
 } from "react";
 import {
   ArrowUp,
+  AudioLines,
   Check,
   Command,
   Copy,
@@ -21,6 +22,7 @@ import {
   Ellipsis,
   FolderOpen,
   Globe,
+  MessageSquareText,
   SlidersHorizontal,
   Square,
   SquarePen,
@@ -37,7 +39,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
-import { Mic } from "./Mic.tsx";
+import { hear, Mic, pcmOf, speechModel, useEar, write, type Said } from "./Mic.tsx";
 import { NoGpu } from "./NoGpu.tsx";
 import { go, ModelPicker } from "./ModelPicker.tsx";
 
@@ -50,7 +52,15 @@ const REPO = "https://github.com/kasvith/ullm";
 // is faster; 4-bit is half that again, a little less exact (and too coarse for the smallest models)
 const QUANTS = { 8: "8-bit", 4: "4-bit", 0: "16-bit" } as const;
 type Quant = 0 | 4 | 8;
-// what the URL asks for (no model: none loads until one is picked), and the tokens a reply may use (boot()'s vocab: this browser's choice, kept in localStorage)
+// what the page does: chat with a model, or write down speech (Whisper's own model, in the sidebar; no chat model loads
+// for it). Text to speech joins them when the runtime has a model for it
+type Mode = "chat" | "listen";
+const MODES = [
+  ["chat", "Chat", MessageSquareText],
+  ["listen", "Speech to text", AudioLines],
+] as const;
+// what the URL asks for (no model: none loads until one is picked; mode=listen: Speech to text), and the tokens a reply
+// may use (boot()'s vocab: this browser's choice, kept in localStorage)
 const wanted = () => {
   const p = new URLSearchParams(location.search),
     q = Number(p.get("quant") ?? 8);
@@ -58,8 +68,20 @@ const wanted = () => {
     model: p.get("model") ?? "",
     quant: (q in QUANTS ? q : 8) as Quant,
     vocab: localStorage.getItem("ullm.vocab") === "common" ? VOCAB : 0,
+    mode: (p.get("mode") === "listen" ? "listen" : "chat") as Mode,
   };
 };
+const chatting = () => !!wanted().model && wanted().mode === "chat"; // the chat model loads on arrival
+// a transcript's language, by name; its clip's length
+const langs = new Intl.DisplayNames(["en"], { type: "language" });
+const langName = (code: string) => {
+  try {
+    return langs.of(code) ?? code;
+  } catch {
+    return code;
+  }
+};
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 // Common: a reply picks only from the first VOCAB token ids (and the special ones). Byte-level BPE vocabularies number
 // tokens about by frequency, so decode skips scoring the rest: most of lm_head, the largest matvec. Rarer words then
 // come out in pieces or as other words, even in English; scripts other than Latin mostly have no tokens left.
@@ -105,11 +127,13 @@ const mb = (n: number) => (n / 1e6).toFixed(0);
 const count = (n: number) => (n >= 1e9 ? `${+(n / 1e9).toFixed(2)}B` : `${Math.round(n / 1e6)}M`);
 const since = (t: number) => ((performance.now() - t) / 1e3).toFixed(1);
 const repoName = (id: string) => id.split("/").pop()!;
+const bitsOf = (rt?: Runtime | null) => (rt?.meta["config.json"]?.torch_dtype === "float32" ? "32-bit" : "16-bit"); // quant 0 keeps the files' type
 
 // live: the reply being written; note: how a reply ended, shown under it
 type Turn = Message & { live?: boolean; note?: string };
 type Status = { text: string; bad?: boolean };
 type Load = { got: number; total: number; resuming: boolean }; // weights streaming in
+type Heard = Said & { from: string }; // a transcript, and what it's of: a recording or a file
 const plain = (turns: Turn[]): Message[] => turns.map(({ role, content }) => ({ role, content })); // what templates and snapshots get
 
 declare global {
@@ -128,8 +152,11 @@ export function App() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [reply, setReply] = useState<string | null>(null); // the reply being generated
   const [rate, setRate] = useState<number | null>(null); // decode tokens/s of that reply, or of the last one
-  const [busy, setBusy] = useState(() => !!wanted().model);
-  const [load, setLoad] = useState<Load | null>(() => (wanted().model ? { got: 0, total: 0, resuming: false } : null)); // null when idle
+  const [busy, setBusy] = useState(chatting);
+  const [load, setLoad] = useState<Load | null>(() => (chatting() ? { got: 0, total: 0, resuming: false } : null)); // null when idle
+  const [mode, setMode] = useState(() => wanted().mode);
+  const [heard, setHeard] = useState<Heard[]>([]); // Speech to text's transcripts, oldest first
+  const [opening, setOpening] = useState(""); // an audio file being written down
   const [status, setStatus] = useState<Status>({ text: "" }); // the panel's speed line shows it; an error gets a line under the composer
   const [draft, setDraft] = useState("");
   const [temp, setTemp] = useState(() => stored("ullm.temp", (v) => v >= 0 && v <= 2, TEMP));
@@ -138,6 +165,7 @@ export function App() {
   const log = useRef<HTMLElement>(null),
     input = useRef<HTMLTextAreaElement>(null),
     file = useRef<HTMLInputElement>(null),
+    audio = useRef<HTMLInputElement>(null),
     stop = useRef(false), // Stop (or Esc) while a reply is written: it ends after the token in flight
     fresh = useRef(false); // New chat while a reply is written: it stops, then the conversation goes
 
@@ -201,7 +229,11 @@ export function App() {
     setBusy(false);
   }
   // oxlint-disable-next-line react-hooks/exhaustive-deps, react/set-state-in-effect, react/exhaustive-effect-dependencies -- load once, on mount
-  useEffect(() => void (wanted().model && start()), []);
+  useEffect(() => void (chatting() && start()), []);
+  const listen = mode === "listen",
+    ear = useEar(); // Whisper, as it loads
+  // Speech to text shows its model loaded, as Chat does (the mic loads it only when used)
+  useEffect(() => void (listen && hear().catch(() => {})), [listen]);
   const writing = reply != null;
   useEffect(() => {
     if (!writing) return;
@@ -228,8 +260,15 @@ export function App() {
   }, []);
   // the picker and the weights buttons change the URL; so do back and forward. Mid-load or mid-reply there's no
   // stopping the GPU, so then the page reloads instead; so does back to no model
+  // back or forward across the mode switch changes only the mode: the chat model stays as it is
   useEffect(() => {
-    const on = () => (!wanted().model || (busy && !failed) ? location.reload() : void start());
+    const on = () => {
+      const w = wanted();
+      setMode(w.mode);
+      if (w.mode === "listen" || (w.model === model && w.quant === quant && w.vocab === vocab && (llm || busy))) return;
+      if (!w.model || (busy && !failed)) location.reload();
+      else void start();
+    };
     addEventListener("popstate", on);
     return () => removeEventListener("popstate", on);
   });
@@ -297,6 +336,31 @@ export function App() {
     setBusy(false);
   }
 
+  // Chat or Speech to text: the URL says which; the chat model loads when Chat is first shown
+  function toMode(m: Mode) {
+    const u = new URL(location.href);
+    if (m === "listen") u.searchParams.set("mode", m);
+    else u.searchParams.delete("mode");
+    history.pushState(null, "", u);
+    setMode(m);
+    setStatus({ text: "" });
+    if (m === "chat" && !llm && !busy && wanted().model) void start();
+  }
+
+  // ponytail: a file and a recording written down at once would share Whisper's one context; one at a time in practice
+  async function openAudio(f: File) {
+    setOpening(f.name);
+    setStatus({ text: "" });
+    try {
+      const said = await write(await pcmOf(f));
+      if (said.text) setHeard((h) => [...h, { ...said, from: f.name }]);
+      else setStatus({ text: `Heard no speech in ${f.name}.`, bad: true });
+    } catch (e) {
+      setStatus({ text: `Speech: ${(e as Error).message}`, bad: true });
+    }
+    setOpening("");
+  }
+
   // start over, the model as it is: the next prompt shares little with the old one, so its prefill re-syncs the KV
   function newChat() {
     if (writing) return void (stop.current = fresh.current = true);
@@ -323,7 +387,7 @@ export function App() {
   const line = (!status.bad && status.text) || (rate != null ? `${rate.toFixed(0)} tokens/s in the last reply` : "");
   const shown: Turn[] = writing ? [...turns, { role: "assistant", content: reply, live: true }] : turns;
   const progress = load ? (load.total ? load.got / load.total : 0) : llm ? 1 : 0;
-  const fileBits = llm?.meta["config.json"]?.torch_dtype === "float32" ? "32-bit" : "16-bit"; // quant 0 keeps the files' type
+  const fileBits = bitsOf(llm);
   // a repo published in 4 bits (AWQ, GPTQ): its matrices load as they are, whatever the weights setting
   const pre: string | undefined = llm?.meta["config.json"]?.quantization_config?.quant_method;
   const bitsText = pre ? `4-bit ${pre.toUpperCase()}` : quant ? QUANTS[quant] : fileBits;
@@ -342,6 +406,29 @@ export function App() {
     : llm
       ? `${count(llm.params)} in ${bitsText}, ${mb(llm.gpuBytes)} MB on the GPU`
       : "Nothing loaded";
+  // the sidebar's model: the chat model, or in Speech to text, Whisper (as published: no weights choice yet)
+  const ew = ear?.w,
+    live = writing && !listen; // a reply being written, shown
+  const side = listen
+    ? {
+        model: ear?.model ?? speechModel(),
+        progress: ew ? 1 : ear?.total ? ear.got / ear.total : 0,
+        loading: !!ear && !ew && !ear.error,
+        fact: ear?.error
+          ? `Couldn't load it: ${ear.error}.`
+          : ew
+            ? `${count(ew.params)} parameters in ${bitsOf(ew)}: ${mb(ew.gpuBytes)} MB on your GPU.`
+            : ear?.total
+              ? `Loading onto your GPU: ${mb(ear.got)} of ${mb(ear.total)} MB.`
+              : "Loading…",
+        short: ew
+          ? `${count(ew.params)} in ${bitsOf(ew)}, ${mb(ew.gpuBytes)} MB on the GPU`
+          : ear?.total
+            ? `Loading: ${mb(ear.got)} of ${mb(ear.total)} MB`
+            : "Loading…",
+        line: ear?.ms ? `Loaded in ${(ear.ms / 1e3).toFixed(1)}s` : "",
+      }
+    : { model, progress, loading: !!load, fact, short, line };
 
   // the conversation's actions, and the settings: in the top bar (bar) or a phone's menu
   const actions = (bar: boolean) => (
@@ -388,10 +475,10 @@ export function App() {
         >
           {/* the lattice has a box of its own: nothing below it can resize it; a gradient fades it into the ground */}
           <Lattice
-            progress={progress}
-            loading={!!load}
-            bits={pre ? 4 : quant || 16}
-            active={writing}
+            progress={side.progress}
+            loading={side.loading}
+            bits={listen ? 16 : pre ? 4 : quant || 16}
+            active={live}
             className="absolute inset-x-0 top-16 h-[calc(100%-4rem)] w-full narrow:top-0 narrow:h-full narrow:opacity-60"
           />
           <div className="relative z-10 flex h-16 flex-none items-center justify-between pr-4 pl-7 narrow:sr-only">
@@ -414,45 +501,46 @@ export function App() {
               <div
                 className={cn(
                   "h-full bg-meter transition-[width,opacity] duration-200",
-                  !load && "opacity-0 duration-700",
+                  !side.loading && "opacity-0 duration-700",
                 )}
-                style={{ width: `${progress * 100}%` }}
+                style={{ width: `${side.progress * 100}%` }}
               />
             </div>
             <div className="flex flex-col gap-4.5 px-7 pt-5 pb-4.5 narrow:flex-row narrow:items-center narrow:gap-1.5 narrow:p-2">
               <ModelPicker
-                model={model}
+                model={side.model}
                 quant={quant}
+                speech={listen}
                 shortcut={keys("K")}
                 onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
-                sub={writing && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : short}
+                sub={live && rate != null ? <span className="text-meter">{rate.toFixed(0)} tokens/s</span> : side.short}
               />
               <div className="flex min-h-[77px] flex-col gap-2 narrow:hidden">
                 {/* the block holds two lines of this (77px: 2 × 25.5, the gap, the speed line), so a fact that wraps
                   once loaded doesn't move anything */}
-                <p className="font-serif text-[17px] leading-normal text-soft">{fact}</p>
+                <p className="font-serif text-[17px] leading-normal text-soft">{side.fact}</p>
                 {/* always there, so nothing moves when a reply starts */}
                 {/* the live speed while a reply is written; otherwise the latest on the model: loaded, saved, or the
                   last reply's speed */}
-                <p
-                  className={cn("flex h-[18px] items-center gap-2.5", writing ? "text-meter" : "text-muted-foreground")}
-                >
-                  {(writing || line) && (
+                <p className={cn("flex h-[18px] items-center gap-2.5", live ? "text-meter" : "text-muted-foreground")}>
+                  {(live || side.line) && (
                     <span
                       aria-hidden
-                      className={cn("size-2 rounded-[2px]", writing ? "bg-meter" : "bg-muted-foreground/40")}
+                      className={cn("size-2 rounded-[2px]", live ? "bg-meter" : "bg-muted-foreground/40")}
                     />
                   )}
-                  {writing ? rate != null && `${rate.toFixed(0)} tokens/s` : line}
+                  {live ? rate != null && `${rate.toFixed(0)} tokens/s` : side.line}
                 </p>
               </div>
-              <Weights
-                model={model}
-                quant={quant}
-                pre={pre}
-                disabled={(busy && !failed) || !model}
-                className="narrow:hidden"
-              />
+              {!listen && (
+                <Weights
+                  model={model}
+                  quant={quant}
+                  pre={pre}
+                  disabled={(busy && !failed) || !model}
+                  className="narrow:hidden"
+                />
+              )}
               <Credits className="-my-2 narrow:hidden" />
               {/* phones: the rest of the panel, and New chat / Save / Resume, behind one button in the header */}
               <Popover>
@@ -470,15 +558,21 @@ export function App() {
                   sideOffset={8}
                   className="flex w-[min(340px,calc(100vw-24px))] flex-col gap-5 rounded-[14px] p-4 font-mono text-xs"
                 >
-                  {/* four across: each icon over its label */}
-                  <div className="grid grid-cols-4 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
-                    {actions(false)}
-                  </div>
-                  <Weights model={model} quant={quant} pre={pre} disabled={(busy && !failed) || !model} />
+                  {!listen && (
+                    <>
+                      {/* four across: each icon over its label */}
+                      <div className="grid grid-cols-4 gap-2 [&>button]:h-auto [&>button]:flex-col [&>button]:gap-1.5 [&>button]:px-2 [&>button]:py-2.5">
+                        {actions(false)}
+                      </div>
+                      <Weights model={model} quant={quant} pre={pre} disabled={(busy && !failed) || !model} />
+                    </>
+                  )}
                   <Credits className="-my-2" />
                 </PopoverContent>
               </Popover>
             </div>
+            {/* phones: the modes, under the header */}
+            <Modes mode={mode} onPick={toMode} className="mx-2 mb-2 hidden narrow:grid" />
           </div>
         </aside>
 
@@ -490,7 +584,8 @@ export function App() {
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
           >
             <div className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end gap-2 bg-linear-to-b from-background from-70% to-transparent px-6 narrow:hidden">
-              {actions(true)}
+              <Modes mode={mode} onPick={toMode} className="mr-auto" />
+              {!listen && actions(true)}
               <input
                 ref={file}
                 type="file"
@@ -507,7 +602,9 @@ export function App() {
               aria-live="polite"
               className="mx-auto w-full max-w-[680px] flex-1 px-8 pt-2 pb-6 narrow:px-4 narrow:pt-4 narrow:pb-4"
             >
-              {shown.length ? (
+              {listen ? (
+                <Transcripts heard={heard} />
+              ) : shown.length ? (
                 shown.map((m, i) =>
                   m.role === "user" ? (
                     <p
@@ -538,101 +635,162 @@ export function App() {
               )}
             </div>
 
-            {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
-            (keys from its fields bubble up here) */}
-            {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-            <form
-              onSubmit={send}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-                if (e.metaKey || e.ctrlKey || e.target === input.current) {
-                  e.preventDefault();
-                  e.currentTarget.requestSubmit();
-                }
-              }}
-              className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
-            >
-              <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
-                <textarea
-                  ref={input}
-                  rows={1}
-                  placeholder={llm || busy ? "Ask something" : "Choose a model first"}
-                  title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
-                  aria-label="Message"
-                  disabled={busy || !llm}
-                  value={draft}
-                  className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    // it grows with what's typed, up to its max-height; a log at its end stays there
-                    const l = log.current!,
-                      end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
-                    e.target.style.height = "auto";
-                    e.target.style.height = `${e.target.scrollHeight}px`;
-                    if (end) l.scrollTop = l.scrollHeight;
+            {listen ? (
+              // Speech to text: record, or open or drop an audio file, where Chat's composer is
+              <div className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]">
+                {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- a drop target; Open a file does the same */}
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const f = e.dataTransfer.files[0];
+                    if (f && !opening) void openAudio(f);
                   }}
-                />
-                <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
+                  className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-[14px] border border-dashed border-muted-foreground/40 bg-card p-3.5 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)]"
+                >
                   <Mic
-                    disabled={busy || !llm}
-                    className="narrow:order-1"
+                    big
+                    disabled={!!opening}
+                    onText={(said) => setHeard((h) => [...h, { ...said, from: "Recording" }])}
                     onError={(text) => setStatus({ text, bad: true })}
-                    onText={(said) => {
-                      setDraft((d) => (d.trim() ? `${d.trimEnd()} ${said}` : said));
-                      requestAnimationFrame(() => {
-                        const t = input.current!;
-                        t.style.height = "auto";
-                        t.style.height = `${t.scrollHeight}px`;
-                        t.focus();
-                      });
+                  />
+                  <p className="flex min-w-0 flex-1 flex-col gap-1">
+                    <span className="text-sm">
+                      {opening ? (
+                        `Writing down ${opening}…`
+                      ) : (
+                        <>
+                          Record, or <span className="narrow:hidden">drop an audio file</span>
+                          <span className="hidden narrow:inline">open a file</span>
+                        </>
+                      )}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">Up to 30 s a clip</span>
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!!opening}
+                    onClick={() => audio.current?.click()}
+                    aria-label="Open a file"
+                    className="h-11 rounded-[10px] text-xs narrow:size-11 narrow:p-0"
+                  >
+                    <FolderOpen className="hidden narrow:block" />
+                    <span className="narrow:hidden">Open a file</span>
+                  </Button>
+                  <input
+                    ref={audio}
+                    type="file"
+                    accept="audio/*,video/*"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (f) void openAudio(f);
                     }}
                   />
-                  <Button
-                    // while a reply is written, Send is Stop (same size, so nothing moves)
-                    type={writing ? "button" : "submit"}
-                    onClick={writing ? () => (stop.current = true) : undefined}
-                    disabled={busy && !writing}
-                    aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
-                    className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
-                  >
-                    {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
-                    <span className="grid narrow:hidden">
-                      <span
-                        className={cn(
-                          "flex items-center justify-between gap-3 [grid-area:1/1]",
-                          writing && "invisible",
-                        )}
-                      >
-                        Send
-                        <Kbd className={KBD}>
-                          {MAC ? <Command className="size-3.5" /> : "Ctrl"}
-                          <CornerDownLeft className="size-3.5" />
-                        </Kbd>
-                      </span>
-                      <span
-                        className={cn(
-                          "flex items-center justify-between gap-3 [grid-area:1/1]",
-                          !writing && "invisible",
-                        )}
-                      >
-                        Stop
-                        <Kbd className={KBD}>Esc</Kbd>
-                      </span>
-                    </span>
-                    <span className="hidden narrow:contents">
-                      <span className="sr-only">{writing ? "Stop" : "Send"}</span>
-                      {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
-                    </span>
-                  </Button>
                 </div>
+                {status.bad && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
               </div>
-              {/* an error gets a line of its own, under the box */}
-              {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
-            </form>
+            ) : (
+              <>
+                {/* Enter sends from the message box; ⌘/Ctrl+Enter from anywhere in the composer, the settings panel too
+            (keys from its fields bubble up here) */}
+                {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+                <form
+                  onSubmit={send}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+                    if (e.metaKey || e.ctrlKey || e.target === input.current) {
+                      e.preventDefault();
+                      e.currentTarget.requestSubmit();
+                    }
+                  }}
+                  className="sticky bottom-0 z-10 mx-auto w-full max-w-[680px] flex-none bg-linear-to-b from-transparent to-background to-[1.5rem] px-8 pt-6 pb-6 narrow:px-2 narrow:pt-4 narrow:pb-[max(0.5rem,var(--safe-b))]"
+                >
+                  <div className="@container rounded-[14px] border bg-card shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)] focus-within:border-muted-foreground narrow:flex narrow:items-end narrow:gap-1 narrow:p-1">
+                    <textarea
+                      ref={input}
+                      rows={1}
+                      placeholder={llm || busy ? "Ask something" : "Choose a model first"}
+                      title={`Enter or ${MAC ? "⌘" : "Ctrl+"}Enter to send, Shift+Enter for a new line`}
+                      aria-label="Message"
+                      disabled={busy || !llm}
+                      value={draft}
+                      className="block max-h-48 min-h-[calc(2lh+1.25rem)] w-full resize-none bg-transparent px-4.5 pt-4 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed narrow:order-2 narrow:max-h-40 narrow:min-h-0 narrow:min-w-0 narrow:flex-1 narrow:px-1 narrow:py-2.5 narrow:text-base narrow:leading-normal"
+                      onChange={(e) => {
+                        setDraft(e.target.value);
+                        // it grows with what's typed, up to its max-height; a log at its end stays there
+                        const l = log.current!,
+                          end = l.scrollHeight - l.scrollTop - l.clientHeight < 8;
+                        e.target.style.height = "auto";
+                        e.target.style.height = `${e.target.scrollHeight}px`;
+                        if (end) l.scrollTop = l.scrollHeight;
+                      }}
+                    />
+                    <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
+                      <Mic
+                        disabled={busy || !llm}
+                        className="narrow:order-1"
+                        onError={(text) => setStatus({ text, bad: true })}
+                        onText={({ text: said }) => {
+                          setDraft((d) => (d.trim() ? `${d.trimEnd()} ${said}` : said));
+                          requestAnimationFrame(() => {
+                            const t = input.current!;
+                            t.style.height = "auto";
+                            t.style.height = `${t.scrollHeight}px`;
+                            t.focus();
+                          });
+                        }}
+                      />
+                      <Button
+                        // while a reply is written, Send is Stop (same size, so nothing moves)
+                        type={writing ? "button" : "submit"}
+                        onClick={writing ? () => (stop.current = true) : undefined}
+                        disabled={busy && !writing}
+                        aria-keyshortcuts={writing ? "Escape" : "Meta+Enter Control+Enter"}
+                        className="ml-auto h-11 rounded-[10px] pr-2.5 pl-4.5 text-xs font-semibold narrow:order-3 narrow:size-11 narrow:p-0"
+                      >
+                        {/* both labels share one cell, so the button is as wide as the wider: nothing moves when it turns */}
+                        <span className="grid narrow:hidden">
+                          <span
+                            className={cn(
+                              "flex items-center justify-between gap-3 [grid-area:1/1]",
+                              writing && "invisible",
+                            )}
+                          >
+                            Send
+                            <Kbd className={KBD}>
+                              {MAC ? <Command className="size-3.5" /> : "Ctrl"}
+                              <CornerDownLeft className="size-3.5" />
+                            </Kbd>
+                          </span>
+                          <span
+                            className={cn(
+                              "flex items-center justify-between gap-3 [grid-area:1/1]",
+                              !writing && "invisible",
+                            )}
+                          >
+                            Stop
+                            <Kbd className={KBD}>Esc</Kbd>
+                          </span>
+                        </span>
+                        <span className="hidden narrow:contents">
+                          <span className="sr-only">{writing ? "Stop" : "Send"}</span>
+                          {writing ? <Square className="size-4 fill-current" /> : <ArrowUp className="size-5" />}
+                        </span>
+                      </Button>
+                    </div>
+                  </div>
+                  {/* an error gets a line of its own, under the box */}
+                  {status.bad && !noGpu && <p className="mt-2 px-1 text-destructive">{status.text}</p>}
+                </form>
+              </>
+            )}
           </main>
           {/* a model loading: how far, over the column (the conversation stays under it, and carries over); it shows
           only if loading takes a moment */}
-          {load && (
+          {load && !listen && (
             <div className="absolute inset-0 z-20 grid animate-in place-items-center bg-background/60 p-4 backdrop-blur-[2px] delay-300 duration-300 fade-in fill-mode-backwards">
               <div className="w-[min(400px,100%)] rounded-[14px] border bg-card p-6 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.5),inset_0_1px_0_rgb(255_255_255/0.04)]">
                 <p className="text-muted-foreground">
@@ -949,6 +1107,63 @@ function Credits({ className }: { className?: string }) {
       </a>
     </p>
   );
+}
+
+// Chat or Speech to text: a row in the top bar; on a phone, under the header
+function Modes({ mode, onPick, className }: { mode: Mode; onPick: (m: Mode) => void; className?: string }) {
+  return (
+    <nav
+      aria-label="Mode"
+      className={cn(
+        "flex gap-[3px] rounded-[11px] border p-[3px] narrow:auto-cols-fr narrow:grid-flow-col narrow:bg-card/75 narrow:backdrop-blur-md",
+        className,
+      )}
+    >
+      {MODES.map(([m, label, Icon]) => (
+        <button
+          key={m}
+          type="button"
+          aria-pressed={m === mode}
+          onClick={() => m !== mode && onPick(m)}
+          className={cn(
+            "flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-xs narrow:h-10 [&_svg]:size-4 narrow:[&_svg]:hidden",
+            m === mode ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          <Icon aria-hidden />
+          {label}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+// Speech to text's log: each transcript under what it's of; before any, what the mode does
+function Transcripts({ heard }: { heard: Heard[] }) {
+  if (!heard.length)
+    return (
+      <div className="pt-[12vh] font-serif narrow:pt-4">
+        <p className="mb-5 max-w-[24ch] text-[30px] leading-[1.3] tracking-[-0.01em] narrow:text-2xl">
+          Speak, or open a recording. It&apos;s written down on your GPU; the audio never leaves this tab.
+        </p>
+        <p className="max-w-[46ch] text-lg leading-[1.65] text-soft">
+          Whisper works out the language, then writes in it. Up to 30 s a clip.
+        </p>
+        <Credits className="mt-8 hidden font-mono narrow:flex" />
+      </div>
+    );
+  return heard.map((s, i) => (
+    <div key={i} className="mt-7">
+      <p className="mb-2 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+        <span>
+          {s.from} · {clock(Math.min(s.secs, 30))}
+          {s.secs > 30 && ` of ${clock(s.secs)}`} · {langName(s.lang)} · written in {Math.round(s.ms)} ms
+        </span>
+        <CopyReply text={s.text} />
+      </p>
+      <p className={REPLY}>{s.text}</p>
+    </div>
+  ));
 }
 
 // what the log shows before there is a conversation

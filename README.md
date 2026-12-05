@@ -9,8 +9,9 @@ browser keeps them. Weights can be stored as 8-bit or 4-bit integers, quantized 
 (at 4 bits, the few matrices it hurts most stay at 8); the browser then keeps those too (in OPFS), and
 later loads skip the quantizing.
 
-Speech to text too: the message box's mic records, and Whisper (its encoder and decoder in the same runtime, the
-log-mel spectrogram a kernel of its own) writes it down on the GPU.
+Speech to text too, in a mode of its own (no chat model needed: record, or open an audio file) or from the message
+box's mic: Whisper (its encoder and decoder in the same runtime, the log-mel spectrogram a kernel of its own) writes it
+down on the GPU.
 
 A conversation can be saved to a file of a few MB (its tokens, the KV cache rows in use, the sampler's
 state) and resumed in another tab or worker: the model loads as usual, the conversation picks up where it was.

@@ -1,18 +1,19 @@
-import { Check, ChevronsUpDown, HardDrive } from "lucide-react";
+import { ArrowRight, AudioLines, Check, ChevronsUpDown, HardDrive, Type } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cachedModels } from "../host/host.ts";
 import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { setSpeechModel, speechModel } from "./Mic.tsx";
+import { hear, setSpeechModel } from "./Mic.tsx";
 import { Storage } from "./Storage.tsx";
+import { cn } from "cn";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
 // a causal LM, not gated (the /hf mirror has no token), float safetensors or 4-bit AWQ / GPTQ ones. Searches also
-// list the rest, with why. Its Speech to text list does the same for Whisper models: picking one sets the mic's.
+// list the rest, with why. In Speech to text mode (speech) it lists speech recognizers the same way: picking one sets
+// the Whisper the mode and the mic use. A badge on each row says what goes in and what comes out.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.4 }; // GPU bytes per file byte, for 16-bit files
@@ -23,7 +24,7 @@ const pre = (c: Config) =>
   ["awq", "gptq"].includes(c.quantization_config?.quant_method ?? "") && c.quantization_config?.bits === 4;
 
 // at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16; info: what Hugging Face says of it;
-// speech: a Whisper, for the mic
+// speech: speech to text (a Whisper), else text to text
 type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean; info?: string[]; speech?: boolean };
 type Config = {
   model_type?: string;
@@ -132,7 +133,23 @@ function Current({ on }: { on: boolean }) {
   return <span className="w-3.5 shrink-0">{on && <Check className="size-3.5 text-meter" />}</span>;
 }
 
-function RepoId({ id, info }: { id: string; info?: string[] }) {
+// what goes in and what comes out, as icons: a waveform for speech, T for text
+export function Modality({ speech, className }: { speech?: boolean; className?: string }) {
+  const said = speech ? "Speech to text" : "Text to text";
+  return (
+    <span
+      title={said}
+      className={cn("inline-flex h-5 flex-none items-center gap-1 rounded-md border px-1.5 [&_svg]:size-3", className)}
+    >
+      {speech ? <AudioLines /> : <Type />}
+      <ArrowRight className="size-2.5! text-muted-foreground" />
+      <Type />
+      <span className="sr-only">{said}</span>
+    </span>
+  );
+}
+
+function RepoId({ id, info, speech }: { id: string; info?: string[]; speech?: boolean }) {
   const at = id.indexOf("/") + 1;
   return (
     <span className="flex min-w-0 flex-col gap-1">
@@ -140,13 +157,12 @@ function RepoId({ id, info }: { id: string; info?: string[] }) {
         <span className="text-muted-foreground">{id.slice(0, at)}</span>
         {id.slice(at)}
       </span>
-      {!!info?.length && (
-        <span className="truncate text-[11px] text-muted-foreground *:not-last:mr-3">
-          {info.map((t) => (
-            <span key={t}>{t}</span>
-          ))}
-        </span>
-      )}
+      <span className="flex items-center gap-3 truncate text-[11px] text-muted-foreground">
+        <Modality speech={speech} className="text-foreground/80" />
+        {info?.map((t) => (
+          <span key={t}>{t}</span>
+        ))}
+      </span>
     </span>
   );
 }
@@ -156,12 +172,14 @@ function RepoId({ id, info }: { id: string; info?: string[] }) {
 export function ModelPicker({
   model,
   quant,
+  speech = false,
   sub,
   shortcut,
   onClear,
 }: {
   model: string;
   quant: number;
+  speech?: boolean; // Speech to text mode: speech recognizers, the one picked for it
   sub?: ReactNode;
   shortcut: { shown: string; aria: string }; // opens it
   onClear: () => void;
@@ -169,8 +187,6 @@ export function ModelPicker({
   const [open, setOpen] = useState(!model); // nothing loaded yet: the list is the first thing to do
   const [kept, setKept] = useState(false); // the Storage dialog
   const [q, setQ] = useState("");
-  const [speech, setSpeech] = useState(false); // the Speech to text list
-  const [heard, setHeard] = useState(speechModel); // the mic's model
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
 
   useEffect(() => {
@@ -218,9 +234,9 @@ export function ModelPicker({
     setOpen(false);
     if (!speech) return go(id, at4 ? 4 : quant);
     setSpeechModel(id);
-    setHeard(id);
+    void hear().catch(() => {}); // the sidebar shows how it goes
   };
-  const on = (id: string) => id === (speech ? heard : model);
+  const on = (id: string) => id === model;
   const size = (r: Row) => gbText(r.pre || speech ? r.gb : r.gb * ON_GPU[quant]!); // Whisper loads as it is
   const at = model.indexOf("/") + 1;
   const typed = q.trim(),
@@ -264,16 +280,6 @@ export function ModelPicker({
           className="top-[10vh] translate-y-0 gap-0 overflow-hidden rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)] sm:max-w-[700px]"
         >
           <DialogTitle className="sr-only">Choose a model</DialogTitle>
-          <Tabs
-            value={speech ? "speech" : "chat"}
-            onValueChange={(v) => setSpeech(v === "speech")}
-            className="px-3 pt-3"
-          >
-            <TabsList>
-              <TabsTrigger value="chat">Chat</TabsTrigger>
-              <TabsTrigger value="speech">Speech to text</TabsTrigger>
-            </TabsList>
-          </Tabs>
           <Command shouldFilter={false}>
             <CommandInput
               className="narrow:text-base"
@@ -283,7 +289,7 @@ export function ModelPicker({
             />
             <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
               {speech
-                ? "The mic's model: it writes what you say into the message box."
+                ? "Weight sizes as published: the GPU memory a model needs. It writes down what you say, here and from the chat's mic."
                 : `Weight sizes at ${quant ? `${quant}-bit` : "16-bit"}: the GPU memory a model needs.`}
             </p>
             <CommandList className="max-h-[min(540px,calc(80vh-130px))]">
@@ -307,7 +313,7 @@ export function ModelPicker({
                       className="min-h-11 py-2.5"
                     >
                       <Current on={on(r.id)} />
-                      <RepoId id={r.id} info={r.info} />
+                      <RepoId id={r.id} info={r.info} speech={speech} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
                         {r.why || size(r)}
                       </span>
@@ -320,7 +326,7 @@ export function ModelPicker({
                   {runs.map((r) => (
                     <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id, r.pre)} className="min-h-11 py-2.5">
                       <Current on={on(r.id)} />
-                      <RepoId id={r.id} info={r.info} />
+                      <RepoId id={r.id} info={r.info} speech={speech} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">{size(r)}</span>
                     </CommandItem>
                   ))}
@@ -331,7 +337,7 @@ export function ModelPicker({
                   {wont.map((r) => (
                     <CommandItem key={r.id} value={r.id} disabled className="min-h-11 py-2.5">
                       <Current on={false} />
-                      <RepoId id={r.id} info={r.info} />
+                      <RepoId id={r.id} info={r.info} speech={speech} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap">{r.why}</span>
                     </CommandItem>
                   ))}

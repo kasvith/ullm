@@ -27,9 +27,10 @@ if (vv) {
 if (import.meta.env.PROD) navigator.serviceWorker?.register("/sw.js");
 
 // a bare URL loads the model last loaded here, if this browser still has it at those weights (no download); else
-// App opens the picker
+// App opens the picker. Not in Speech to text (mode=listen): no chat model loads there
 const last = JSON.parse(localStorage.getItem("ullm.last") ?? "null") as { model: string; quant: number } | null;
-if (last && !new URLSearchParams(location.search).has("model")) {
+const p = new URLSearchParams(location.search);
+if (last && !p.has("model") && p.get("mode") !== "listen") {
   const m = (await downloaded().catch(() => [])).find((d) => d.id === last.model && !d.why);
   if (m && (!m.at || m.at.includes(last.quant)))
     history.replaceState(null, "", `?model=${encodeURIComponent(last.model)}&quant=${last.quant}`);
