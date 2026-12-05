@@ -171,7 +171,8 @@ function RepoId({ id, info, speech }: { id: string; info?: string[]; speech?: bo
 }
 
 // The model, as a button that opens a searchable list (a dialog, near the top: room for the list whatever the window); children go under the list (the weights, on a phone).
-// sub: a line under the name on phones, where the picker is the page's header; onClear: after Clear all (Storage)
+// sub: a line under the name on phones, where the picker is the page's header; onClear: after Clear all (Storage);
+// trigger: a button of its own in place of the sidebar's (Chat's settings, for the mic's model)
 export function ModelPicker({
   model,
   quant,
@@ -179,13 +180,15 @@ export function ModelPicker({
   sub,
   shortcut,
   onClear,
+  trigger,
 }: {
   model: string;
   quant: number;
   speech?: boolean; // Speech to text mode: speech recognizers, the one picked for it
   sub?: ReactNode;
-  shortcut: { shown: string; aria: string }; // opens it
+  shortcut?: { shown: string; aria: string }; // opens it
   onClear: () => void;
+  trigger?: ReactNode;
 }) {
   const [open, setOpen] = useState(!model); // nothing loaded yet: the list is the first thing to do
   const [kept, setKept] = useState(false); // the Storage dialog
@@ -248,35 +251,39 @@ export function ModelPicker({
   return (
     <>
       <Dialog open={open} onOpenChange={setOpen}>
-        <Tooltip delayDuration={600}>
-          <TooltipTrigger asChild>
-            <DialogTrigger asChild>
-              <Button
-                variant="outline"
-                aria-keyshortcuts={shortcut.aria}
-                aria-label={model ? `Model: ${model}` : "Choose a model"}
-                className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
-              >
-                <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
-                  <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
-                  <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
-                    {model.slice(at) || "Choose a model"}
-                  </span>
-                  {sub && (
-                    <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">
-                      {sub}
+        {trigger ? (
+          <DialogTrigger asChild>{trigger}</DialogTrigger>
+        ) : (
+          <Tooltip delayDuration={600}>
+            <TooltipTrigger asChild>
+              <DialogTrigger asChild>
+                <Button
+                  variant="outline"
+                  aria-keyshortcuts={shortcut?.aria}
+                  aria-label={model ? `Model: ${model}` : "Choose a model"}
+                  className="h-auto w-full justify-between gap-3.5 rounded-xl bg-card py-3 pr-3.5 pl-4 text-left font-normal shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-secondary narrow:min-w-0 narrow:flex-1 narrow:py-1.5 narrow:pl-3 dark:bg-card dark:hover:bg-secondary narrow:dark:bg-card/75 narrow:dark:backdrop-blur-md"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col gap-1 narrow:gap-0.5">
+                    <span className="text-xs text-muted-foreground narrow:hidden">{model.slice(0, at)}</span>
+                    <span className="truncate font-serif text-[28px] leading-[1.15] font-semibold tracking-[-0.01em] narrow:text-[19px]">
+                      {model.slice(at) || "Choose a model"}
                     </span>
-                  )}
-                </span>
-                <ChevronsUpDown className="size-4.5 text-soft" />
-              </Button>
-            </DialogTrigger>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" className="flex items-center gap-2 font-mono narrow:hidden">
-            Choose a model
-            <Kbd className="font-mono">{shortcut.shown}</Kbd>
-          </TooltipContent>
-        </Tooltip>
+                    {sub && (
+                      <span className="hidden truncate text-[11px] leading-4 text-muted-foreground narrow:block">
+                        {sub}
+                      </span>
+                    )}
+                  </span>
+                  <ChevronsUpDown className="size-4.5 text-soft" />
+                </Button>
+              </DialogTrigger>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="flex items-center gap-2 font-mono narrow:hidden">
+              Choose a model
+              <Kbd className="font-mono">{shortcut?.shown}</Kbd>
+            </TooltipContent>
+          </Tooltip>
+        )}
         <DialogContent
           showCloseButton={false}
           aria-describedby={undefined}

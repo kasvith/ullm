@@ -103,8 +103,8 @@ them. A model not there yet downloads on first use in the app, so ask before loa
 - Modes, in the URL: Chat, or Speech to text (`?mode=listen`), where the sidebar's model is Whisper and no chat model
   loads; the picker then lists speech recognizers (each row's badge: what goes in, what comes out).
 - `Mic.tsx`: the one Whisper runtime both share (`hear()`, `write()`), a runtime of its own beside the chat model's;
-  the mic in Chat's message box, and Speech to text's record button. Which Whisper: the picker's in that mode
-  (localStorage `ullm-speech`).
+  the mic in Chat's message box, and Speech to text's record button. Which Whisper: the picker's in that mode, or
+  Chat's settings (localStorage `ullm-speech`).
 - `sw.ts` is a production-only service worker for the app shell.
 
 **vite.plugin.ts**

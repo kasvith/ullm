@@ -15,6 +15,7 @@ import {
   ArrowUp,
   AudioLines,
   Check,
+  ChevronsUpDown,
   Command,
   Copy,
   CornerDownLeft,
@@ -1002,6 +1003,9 @@ function SettingsPanel({
 }) {
   const { setOpen, setOpenMobile } = useSidebar();
   const t = String(temp);
+  const ear = useEar(), // the mic's Whisper: picked here or in Speech to text, loaded on first use
+    heard = ear?.model ?? speechModel(),
+    at = heard.indexOf("/") + 1;
   return (
     <Sidebar side="right" className="font-mono text-xs">
       <SidebarHeader className="flex-row items-center justify-between pt-3 pr-3 pl-6">
@@ -1048,6 +1052,41 @@ function SettingsPanel({
           />
           <p className="leading-relaxed text-muted-foreground">
             Goes before the conversation, to set how the model replies. Empty: the model's own default.
+          </p>
+        </div>
+        {/* before the vocabulary, whose notes keep room for the longest: nothing then hangs under a gap */}
+        <div className="flex flex-col gap-3">
+          <span className="font-semibold">Speech to text</span>
+          <ModelPicker
+            speech
+            model={heard}
+            quant={0}
+            onClear={() => (setTemp(TEMP), setMax(MAX), setSystem(""))}
+            trigger={
+              <Button
+                variant="outline"
+                aria-label={`Speech to text model: ${heard}`}
+                className="h-11 justify-between gap-3 rounded-lg bg-background px-3 text-xs font-normal dark:bg-background"
+              >
+                <span className="truncate">
+                  <span className="text-muted-foreground">{heard.slice(0, at)}</span>
+                  {heard.slice(at)}
+                </span>
+                <ChevronsUpDown className="text-soft" />
+              </Button>
+            }
+          />
+          <p className="leading-relaxed text-muted-foreground">
+            The message box&apos;s mic writes down what you say with it.{" "}
+            {ear?.error
+              ? `It couldn't load: ${ear.error}.`
+              : ear?.w
+                ? `${mb(ear.w.gpuBytes)} MB on your GPU.`
+                : ear
+                  ? ear.total
+                    ? `Loading onto your GPU: ${mb(ear.got)} of ${mb(ear.total)} MB.`
+                    : "Loading…"
+                  : "It loads the first time you use the mic."}
           </p>
         </div>
         <fieldset className="flex min-w-0 flex-col gap-2">
