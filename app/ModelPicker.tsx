@@ -13,7 +13,7 @@ import { cn } from "cn";
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
 // a causal LM, not gated (the /hf mirror has no token), float safetensors or 4-bit AWQ / GPTQ ones. Searches also
 // list the rest, with why. In Speech to text mode (speech) it lists speech recognizers the same way: picking one sets
-// the Whisper the mode and the mic use. A badge on each row says what goes in and what comes out.
+// the Whisper the mode and the mic use, each row with a badge of what goes in and what comes out.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.4 }; // GPU bytes per file byte, for 16-bit files
@@ -157,12 +157,15 @@ function RepoId({ id, info, speech }: { id: string; info?: string[]; speech?: bo
         <span className="text-muted-foreground">{id.slice(0, at)}</span>
         {id.slice(at)}
       </span>
-      <span className="flex items-center gap-3 truncate text-[11px] text-muted-foreground">
-        <Modality speech={speech} className="text-foreground/80" />
-        {info?.map((t) => (
-          <span key={t}>{t}</span>
-        ))}
-      </span>
+      {/* the badge only on speech models: on text ones every row would say the same */}
+      {(speech || !!info?.length) && (
+        <span className="flex items-center gap-3 truncate text-[11px] text-muted-foreground">
+          {speech && <Modality speech className="text-foreground/80" />}
+          {info?.map((t) => (
+            <span key={t}>{t}</span>
+          ))}
+        </span>
+      )}
     </span>
   );
 }
