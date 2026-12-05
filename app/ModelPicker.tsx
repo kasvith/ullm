@@ -5,12 +5,14 @@ import { Button } from "@/components/ui/button";
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { setSpeechModel, speechModel } from "./Mic.tsx";
 import { Storage } from "./Storage.tsx";
 
 // Hugging Face search. Lists first the repos this runtime can load: a model_type runtime/src/lib.rs init() accepts,
 // a causal LM, not gated (the /hf mirror has no token), float safetensors or 4-bit AWQ / GPTQ ones. Searches also
-// list the rest, with why.
+// list the rest, with why. Its Speech to text list does the same for Whisper models: picking one sets the mic's.
 const TYPES = ["llama", "mistral", "qwen2", "qwen3", "phi3", "phi"];
 const BYTES: Record<string, number> = { BF16: 2, F16: 2, F32: 4 };
 const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.4 }; // GPU bytes per file byte, for 16-bit files
@@ -20,8 +22,9 @@ const ON_GPU: Record<number, number> = { 0: 1, 8: 0.56, 4: 0.4 }; // GPU bytes p
 const pre = (c: Config) =>
   ["awq", "gptq"].includes(c.quantization_config?.quant_method ?? "") && c.quantization_config?.bits === 4;
 
-// at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16; info: what Hugging Face says of it
-type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean; info?: string[] };
+// at: the quants it's kept at (none: all); gb: pre, at 4-bit; else at 16; info: what Hugging Face says of it;
+// speech: a Whisper, for the mic
+type Row = { id: string; gb: number; why: string; at?: number[]; pre?: boolean; info?: string[]; speech?: boolean };
 type Config = {
   model_type?: string;
   architectures?: string[];
@@ -58,7 +61,7 @@ const reason = (c: Config, gated?: unknown, packed?: string) =>
     : !c.model_type
       ? "no config.json"
       : c.model_type === "whisper"
-        ? "speech to text: the message box's mic"
+        ? ""
         : !TYPES.includes(c.model_type)
           ? `${c.model_type} not supported yet`
           : !c.architectures?.some((a) => a.endsWith("ForCausalLM"))
@@ -82,14 +85,15 @@ export const downloaded = (): Promise<Row[]> =>
           why: reason(m.config),
           at: m.at,
           pre: pre(m.config),
+          speech: m.config.model_type === "whisper",
         }))
         .toSorted((a, b) => +!!a.why - +!!b.why || a.id.localeCompare(b.id)),
     )
     .catch(() => []));
 
-async function catalog(q: string): Promise<Row[] | string> {
+async function catalog(q: string, speech: boolean): Promise<Row[] | string> {
   const api =
-    `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&limit=100` +
+    `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&pipeline_tag=${speech ? "automatic-speech-recognition" : "text-generation"}&filter=safetensors&sort=downloads&limit=100` +
     ["config", "safetensors", "gated", "createdAt", "downloads", "likes", "cardData"]
       .map((f) => `&expand[]=${f}`)
       .join("");
@@ -106,7 +110,7 @@ async function catalog(q: string): Promise<Row[] | string> {
         const gb = p.reduce((a, [t, k]) => a + k * bytes(t), 0) / 1e9,
           params = p.reduce((a, [t, k]) => a + k * (pre(c) && t === "I32" ? 8 : 1), 0); // 8 weights per packed I32
         const why = reason(c, m.gated, p.find(([t]) => !BYTES[t])?.[0]);
-        return { id: m.id, gb, why, pre: pre(c), info: about(m, params) };
+        return { id: m.id, gb, why, pre: pre(c), info: about(m, params), speech };
       })
       .filter((r) => r.gb >= 0.05); // < 50 MB: random-weight test fixtures
     return rows.filter((m) => !m.why).concat(q ? rows.filter((m) => m.why) : []);
@@ -165,6 +169,8 @@ export function ModelPicker({
   const [open, setOpen] = useState(!model); // nothing loaded yet: the list is the first thing to do
   const [kept, setKept] = useState(false); // the Storage dialog
   const [q, setQ] = useState("");
+  const [speech, setSpeech] = useState(false); // the Speech to text list
+  const [heard, setHeard] = useState(speechModel); // the mic's model
   const [list, setList] = useState<{ local: Row[]; rows: Row[]; note: string }>({ local: [], rows: [], note: "" }); // local: downloaded
 
   useEffect(() => {
@@ -174,34 +180,48 @@ export function ModelPicker({
     const t = setTimeout(
       async () => {
         const mine = (await downloaded()).filter(
-          (m) => (!m.at || m.at.includes(m.pre ? 4 : quant)) && m.id.toLowerCase().includes(query.toLowerCase()),
+          (m) =>
+            !!m.speech === speech &&
+            (speech || !m.at || m.at.includes(m.pre ? 4 : quant)) &&
+            m.id.toLowerCase().includes(query.toLowerCase()),
         );
         if (stale) return;
-        if (!found.has(query)) {
-          found.set(query, catalog(query));
+        const key = `${speech}:${query}`;
+        if (!found.has(key)) {
+          found.set(key, catalog(query, speech));
           setList({ local: mine, rows: [], note: "Searching Hugging Face…" });
         }
-        const r = await found.get(query)!;
+        const r = await found.get(key)!;
         if (stale) return;
         const ids = new Set(mine.map((m) => m.id));
         if (typeof r === "string") {
-          found.delete(query);
+          found.delete(key);
           setList({ local: mine, rows: [], note: r });
         } else
           setList({
             local: mine.map((m) => ({ ...m, info: r.find((x) => x.id === m.id)?.info })), // what HF said, if it listed it
             rows: r.filter((m) => !ids.has(m.id)),
-            note: r.length || mine.length ? "" : `No text model with safetensors weights matches "${query}".`,
+            note:
+              r.length || mine.length
+                ? ""
+                : `No ${speech ? "speech to text" : "text"} model with safetensors weights matches "${query}".`,
           });
       },
       query ? 200 : 0,
     );
     return () => ((stale = true), clearTimeout(t));
-  }, [q, open, quant]);
+  }, [q, open, quant, speech]);
 
   const runs = list.rows.filter((r) => !r.why),
     wont = list.rows.filter((r) => r.why);
-  const pick = (id: string, at4?: boolean) => (setOpen(false), go(id, at4 ? 4 : quant));
+  const pick = (id: string, at4?: boolean) => {
+    setOpen(false);
+    if (!speech) return go(id, at4 ? 4 : quant);
+    setSpeechModel(id);
+    setHeard(id);
+  };
+  const on = (id: string) => id === (speech ? heard : model);
+  const size = (r: Row) => gbText(r.pre || speech ? r.gb : r.gb * ON_GPU[quant]!); // Whisper loads as it is
   const at = model.indexOf("/") + 1;
   const typed = q.trim(),
     asTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && ![...list.local, ...list.rows].some((r) => r.id === typed); // a repo id search can't find
@@ -244,6 +264,16 @@ export function ModelPicker({
           className="top-[10vh] translate-y-0 gap-0 overflow-hidden rounded-[14px] p-0 font-mono text-xs shadow-[0_24px_64px_rgb(0_0_0/0.45)] sm:max-w-[700px]"
         >
           <DialogTitle className="sr-only">Choose a model</DialogTitle>
+          <Tabs
+            value={speech ? "speech" : "chat"}
+            onValueChange={(v) => setSpeech(v === "speech")}
+            className="px-3 pt-3"
+          >
+            <TabsList>
+              <TabsTrigger value="chat">Chat</TabsTrigger>
+              <TabsTrigger value="speech">Speech to text</TabsTrigger>
+            </TabsList>
+          </Tabs>
           <Command shouldFilter={false}>
             <CommandInput
               className="narrow:text-base"
@@ -252,7 +282,9 @@ export function ModelPicker({
               onValueChange={setQ}
             />
             <p className="px-4 pt-2.5 text-[11px] text-muted-foreground">
-              Weight sizes at {quant ? `${quant}-bit` : "16-bit"}: the GPU memory a model needs.
+              {speech
+                ? "The mic's model: it writes what you say into the message box."
+                : `Weight sizes at ${quant ? `${quant}-bit` : "16-bit"}: the GPU memory a model needs.`}
             </p>
             <CommandList className="max-h-[min(540px,calc(80vh-130px))]">
               {list.note && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{list.note}</p>}
@@ -274,10 +306,10 @@ export function ModelPicker({
                       onSelect={() => pick(r.id, r.pre)}
                       className="min-h-11 py-2.5"
                     >
-                      <Current on={r.id === model} />
+                      <Current on={on(r.id)} />
                       <RepoId id={r.id} info={r.info} />
                       <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                        {r.why || gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
+                        {r.why || size(r)}
                       </span>
                     </CommandItem>
                   ))}
@@ -287,11 +319,9 @@ export function ModelPicker({
                 <CommandGroup heading="On Hugging Face">
                   {runs.map((r) => (
                     <CommandItem key={r.id} value={r.id} onSelect={() => pick(r.id, r.pre)} className="min-h-11 py-2.5">
-                      <Current on={r.id === model} />
+                      <Current on={on(r.id)} />
                       <RepoId id={r.id} info={r.info} />
-                      <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">
-                        {gbText(r.pre ? r.gb : r.gb * ON_GPU[quant]!)}
-                      </span>
+                      <span className="ml-auto shrink-0 pl-4 whitespace-nowrap text-muted-foreground">{size(r)}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>

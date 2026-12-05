@@ -100,7 +100,8 @@ them. A model not there yet downloads on first use in the app, so ask before loa
 - Tailwind v4, with tokens in `globals.css` as `light-dark()` pairs; amber marks only what is live. shadcn/ui components
   live in `app/components/ui`.
 - Replies render through Streamdown, loaded as its own chunk.
-- `Mic.tsx`: speech to text into the message box. Whisper loads on first use (while it records), a runtime of its own.
+- `Mic.tsx`: speech to text into the message box. Whisper loads on first use (while it records), a runtime of its own;
+  which Whisper, the model picker's Speech to text list sets (localStorage `ullm-speech`).
 - `sw.ts` is a production-only service worker for the app shell.
 
 **vite.plugin.ts**
