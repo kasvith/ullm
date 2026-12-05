@@ -13,7 +13,8 @@
 // group of positions) folds its group's scores and V rows into an online softmax of its own, the GRP heads of the
 // same dims sharing their V loads. K and V go 8 f16 to a 16-byte load. No reductions until the groups merge at the end:
 // it is latency-bound, so few barriers and loads in flight together are what keep it short, not fewer FLOPs.
-// consts: HD, HALF, NH, KVD, QKVR, GRP, SCALE, QKNORM, EPS, S, PMIN, TP. prelude: nq, nk (norm weights)
+// XN > 0 (Whisper's cross-attention): the token sees all XN positions of K and V (the encoder's), and writes none.
+// consts: HD, HALF, NH, KVD, QKVR, GRP, SCALE, XN, QKNORM, EPS, S, PMIN, TP. prelude: nq, nk (norm weights)
 @group(0) @binding(0) var<storage, read> p: array<u32>;          // [pos, 1, token]
 @group(0) @binding(1) var<storage, read> cs: array<f32>;         // RoPE [CTX, HALF, 2] cos, sin
 @group(0) @binding(2) var<storage, read> qkv: array<f32>;        // [QKVR]: q NH*HD | k KVD | v KVD
@@ -46,13 +47,13 @@ fn nw(k: bool, d: u32) -> vec4f {
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   if (t == 0u) { wp = p[0]; }
   let pos = workgroupUniformLoad(&wp);
-  let n = pos + 1u;
+  let n = select(pos + 1u, XN, XN > 0u);
   let per = max((n + S - 1u) / S, PMIN);
   let a = wg.z * per; // this split's positions: a..b
   if (a >= n) { return; }
   let b = min(a + per, n);
   let kvh = wg.x;
-  let last = pos < b; // the split that holds pos: it writes pos's k and v
+  let last = XN == 0u && pos < b; // the split that holds pos: it writes pos's k and v
 
   // prep: item t is block bk of head h
   let it = t < ITEMS;

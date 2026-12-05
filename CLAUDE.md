@@ -26,8 +26,10 @@ The browser is for UI work. There is no test runner:
   line per model, exit 1 if any fails. A model's tokenizer, chat template, greedy generation and a long multi-chunk
   prompt are compared token for token with `check/refs/<org>__<repo>.json`. A prompt's KV cache must come out bit for bit the
   same however the prompt was chunked. Then a snapshot is resumed in a fresh runtime and must continue exactly.
+  A Whisper ref instead holds a clip macOS `say` makes (and its PCM's sha256, so a changed voice shows), transcribed
+  greedily, token for token.
 - `--quant 8` or `--quant 4`: weights quantized, checked by teacher-forced agreement (q8 ≥ 0.9, q4 ≥ 0.5). Random-weight
-  `-tiny` models are skipped there. A repo published in 4 bits (AWQ, GPTQ) keeps its matrices as they are: both just
+  `-tiny` models and Whisper are skipped there. A repo published in 4 bits (AWQ, GPTQ) keeps its matrices as they are: both just
   store its 16-bit embeddings in 8 bits.
 - `bun run bench` (check/bench.ts): load time, prefill tok/s (~350 and 1500 tokens) and decode tok/s (short, and 1500
   tokens deep), best of 3, per model and precision. Each number shows its change against main's last run, kept
@@ -70,6 +72,11 @@ them. A model not there yet downloads on first use in the app, so ask before loa
 - `init()`'s `keep` (boot()'s `vocab`, off by default): lm_head scores only ids below it and the special tokens
   past them, so the rest are never picked. Byte-level BPE ids are about frequency order; still, English loses words
   at 32k (6-10% of greedy picks fall outside), and other scripts most of theirs.
+- Whisper (`model_type` whisper, speech to text; not quantized yet): its decoder runs as the LLMs do, each layer adding a
+  cross-attention over the encoder's K and V (attn, attnpre and attnmerge's `XN`), its positions learned (embed.wgsl's
+  `pe`). `init()` also records `enc`, the encoder's program, which `listen()` runs on up to 30 s of 16 kHz audio:
+  `mel.wgsl` (the log-mel spectrogram), `im2col.wgsl` and a matmul per conv, then its layers over all 1500 positions at
+  once. lm_head's bias is -inf for the tokens its generation config suppresses.
 - `tok.rs` implements tokenizer.json (BPE, pre-tokenizers, added tokens). `json.rs` is a minimal JSON parser.
 
 **host/ (TypeScript): the host the wasm runs in.**
@@ -93,6 +100,7 @@ them. A model not there yet downloads on first use in the app, so ask before loa
 - Tailwind v4, with tokens in `globals.css` as `light-dark()` pairs; amber marks only what is live. shadcn/ui components
   live in `app/components/ui`.
 - Replies render through Streamdown, loaded as its own chunk.
+- `Mic.tsx`: speech to text into the message box. Whisper loads on first use (while it records), a runtime of its own.
 - `sw.ts` is a production-only service worker for the app shell.
 
 **vite.plugin.ts**

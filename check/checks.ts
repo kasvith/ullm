@@ -5,7 +5,10 @@
 // quant 8 or 4: the model quantized. It can't match transformers token for token, so generation is checked by
 // teacher-forced agreement instead: how often the greedy pick after each prefix of the reference is the reference's.
 // vocab: boot()'s, the output vocabulary pruned; generation then matches only while no pick falls outside it.
+// Whisper (speech to text): the tokenizer cases, and the transcript of the reference's clip (made by macOS `say`, which
+// must still make the same PCM), greedy, token for token.
 // The library of bun run check:models (models.ts).
+import { tmpdir } from "node:os";
 import { local, root } from "./dawn.ts"; // first: before host.ts loads
 import { chatTemplate, type Message } from "../host/chat.ts";
 import { boot, type BootOptions, type Runtime } from "../host/host.ts";
@@ -20,6 +23,7 @@ type Ref = {
   text: string | null;
   margin?: number[];
   long?: Gen;
+  speech?: { voice: string; text: string; sha256: string };
 };
 export type Result = Record<string, any> & { model: string; pass: boolean };
 
@@ -45,6 +49,12 @@ export async function check(id: string, quant: 0 | 4 | 8, vocab = 0): Promise<Re
       .filter(([s, ids]) => !same(llm!.tokenize(s), ids))
       .map(([s, ids]) => ({ s, got: llm!.tokenize(s), want: ids }));
     res.prompt_ok = same(llm.tokenize(ref.prompt), ref.prompt_ids);
+    if (ref.speech) {
+      Object.assign(res, await transcribe(llm, ref, ref.speech));
+      res.pass = !res.tok_fail.length && res.prompt_ok && res.speech_ok && res.gen_ok;
+      llm.device.destroy();
+      return res;
+    }
     const rendered = chatTemplate(llm.meta)?.(ref.messages) ?? ref.messages.map((m) => m.content).join(""); // base model: plain text
     res.template_ok = undated(rendered) === undated(ref.prompt);
     if (!res.template_ok) res.template = { got: rendered, want: ref.prompt };
@@ -108,7 +118,32 @@ export async function check(id: string, quant: 0 | 4 | 8, vocab = 0): Promise<Re
 
 /** a result as one line */
 export const row = (r: Result, quant: number) =>
-  `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} chunks=${r.chunks_ok}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+  r.listen_ms != null
+    ? `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} speech=${r.speech_ok} gen=${r.gen_match} load=${r.load_s}s listen=${r.listen_ms}ms decode=${r.decode_tok_s} tok/s ${r.error ?? ""}`
+    : `${r.pass ? "PASS" : "FAIL"} ${r.model}  tok_fail=${r.tok_fail?.length} prompt=${r.prompt_ok} template=${r.template_ok} gen=${r.gen_match} chunks=${r.chunks_ok}${quant ? ` agree=${r.agree}` : ` long=${r.long_match}`} snap=${r.snap_ok} ${r.snap_mb}MB save=${r.snap_s}s resume=${r.resume_s}s load=${r.load_s}s prefill=${r.prefill_ms}ms decode=${r.decode_tok_s} tok/s deep: prefill=${r.deep_prefill_ms}ms decode=${r.deep_tok_s} tok/s (${r.deep_n} tokens at ${DEEP}) ${r.error ?? ""}`;
+
+// Whisper: hear the reference's clip, then transcribe it greedily (following its near ties, as LLMs' generation)
+async function transcribe(llm: Runtime, ref: Ref, { voice, text, sha256 }: NonNullable<Ref["speech"]>) {
+  const t = `${tmpdir()}/ullm-say-${process.pid}`;
+  Bun.spawnSync(["say", "-v", voice, "-o", `${t}.aiff`, text]);
+  Bun.spawnSync(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", `${t}.aiff`, `${t}.wav`]);
+  const b = new Uint8Array(await Bun.file(`${t}.wav`).arrayBuffer()),
+    v = new DataView(b.buffer);
+  let at = 12; // RIFF chunks: the samples are "data"'s
+  while (String.fromCharCode(...b.subarray(at, at + 4)) !== "data") at += 8 + v.getUint32(at + 4, true);
+  const pcm = b.slice(at + 8, at + 8 + v.getUint32(at + 4, true)),
+    r: Record<string, unknown> = { speech_ok: new Bun.CryptoHasher("sha256").update(pcm).digest("hex") === sha256 };
+  let t0 = performance.now();
+  llm.listen(Float32Array.from(new Int16Array(pcm.buffer), (x) => x / 32768));
+  for await (const _ of llm.generate(ref.prompt, { max: 1 })); // (the encoder's run ends with the first token)
+  r.listen_ms = Math.round(performance.now() - t0);
+  const ids: number[] = [];
+  t0 = performance.now();
+  for await (const _ of llm.generate(ref.prompt, { temp: 0, max: ref.gen_ids.length, ids }));
+  r.decode_tok_s = +(ids.length / ((performance.now() - t0) / 1e3)).toFixed(1);
+  [r.gen_match, r.gen_ok] = await follow(llm, ref, ids, true);
+  return r;
+}
 
 // Greedy ids, generated after g's prompt, against g's, token for token: ["matched/all", all matched]. A step the
 // reference nearly tied on (its two top logits within TIE: fp32 on a CPU and this runtime's f16 KV cache and sum order

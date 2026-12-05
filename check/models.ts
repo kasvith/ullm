@@ -21,7 +21,7 @@ if (id) {
 let pass = true;
 for (const f of (await readdir(`${root}/check/refs`)).filter((n) => n.endsWith(".json"))) {
   const m = f.slice(0, -5).replace("__", "/");
-  if (quant && m.endsWith("-tiny")) continue;
+  if (quant && (m.endsWith("-tiny") || (await Bun.file(`${root}/check/refs/${f}`).json()).speech)) continue; // (Whisper: not quantized yet)
   const p = Bun.spawn(["bun", import.meta.path, m, ...args], {
     env: process.env, // with dawn.ts's ULLM_GPU_LOCK: Bun.spawn's default env is the one the process started with
     stdout: "pipe",

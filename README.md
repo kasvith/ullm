@@ -9,6 +9,9 @@ browser keeps them. Weights can be stored as 8-bit or 4-bit integers, quantized 
 (at 4 bits, the few matrices it hurts most stay at 8); the browser then keeps those too (in OPFS), and
 later loads skip the quantizing.
 
+Speech to text too: the message box's mic records, and Whisper (its encoder and decoder in the same runtime, the
+log-mel spectrogram a kernel of its own) writes it down on the GPU.
+
 A conversation can be saved to a file of a few MB (its tokens, the KV cache rows in use, the sampler's
 state) and resumed in another tab or worker: the model loads as usual, the conversation picks up where it was.
 
@@ -48,4 +51,4 @@ uv run --with torch --with transformers python -I check/ref.py models/hf/<org>/<
 reference's greedy tokens, teacher-forced.
 
 Supported architectures: Llama, Mistral, Qwen2, Qwen3, Phi-3/3.5/4-mini and Phi-1/1.5/2 (bf16/f16/f32 safetensors;
-stored as is, or 8-/4-bit).
+stored as is, or 8-/4-bit); for speech to text, Whisper (as stored).

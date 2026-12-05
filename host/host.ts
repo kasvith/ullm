@@ -55,6 +55,7 @@ type Exports = {
   tokenize(): number;
   prompt(): number;
   prompt_ids(): number;
+  listen(): number;
   state(): number;
   save(): number;
   load(): number;
@@ -417,6 +418,13 @@ export async function boot({
     const tail = d.decode();
     if (tail) yield tail;
   }
+  // Whisper: hear 16 kHz mono audio (up to 30 s); then generate() continues "<|startoftranscript|><|en|>..." with its
+  // transcript. Clears the context.
+  const listen = (pcm: Float32Array) => {
+    u8(ex.inbuf(pcm.byteLength), pcm.byteLength).set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+    if (ex.listen() < 0)
+      throw new Error(`${model} hears no audio, or not ${pcm.length / 16000} s of it (30 s at most)`);
+  };
   const tokenize = (text: string) => {
     put(text);
     const n = ex.tokenize();
@@ -606,6 +614,7 @@ export async function boot({
 
   return {
     generate,
+    listen,
     tokenize,
     reset: () => ex.reset(),
     seed: (s: number) => ex.seed(s),

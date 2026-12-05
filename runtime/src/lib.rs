@@ -1,4 +1,4 @@
-// ullm: LLM inference runtime in wasm. The host (host/host.ts) is a dumb syscall layer:
+// ullm: LLM (and Whisper speech to text) inference runtime in wasm. The host (host/host.ts) is a dumb syscall layer:
 // named files in, GPU buffers/kernels/dispatches out, plus its RegExp engine for tokenizer splits.
 // Everything model-specific lives here.
 mod json;
@@ -176,6 +176,13 @@ struct Rt {
     rng: u64,
     inbuf: Vec<u8>,
     out: Vec<u8>,
+    // Whisper: the encoder's program (listen()), its audio buffer (pcm: 0 for an LLM) of `samples` f32s, and mel.wgsl's
+    // max, zeroed before each run. erows: while init() records enc, its rows (op_pre and matmul record into enc then)
+    enc: Vec<[u32; 4]>,
+    erows: u32,
+    pcm: u32,
+    samples: usize,
+    mx: u32,
 }
 
 const CHUNK: u32 = 128; // prefill: prompt tokens per run
@@ -264,6 +271,10 @@ impl Rt {
     // into each prefill program: the workgroup counts for a chunk of up to c tokens
     fn op_pre(&mut self, k: u32, bufs: &[u32], xy: impl Fn(u32) -> (u32, u32)) {
         let bg = self.bind(k, bufs);
+        if self.erows > 0 {
+            let (x, y) = xy(self.erows);
+            return self.enc.push([bg, x, y, 1]);
+        }
         for (p, &(c, _)) in self.pre.iter_mut().zip(&PRE) {
             let (x, y) = xy(c);
             p.push([bg, x, y, 1]);
@@ -320,6 +331,11 @@ impl Rt {
             16 => "fn unq4(w: vec4u, j4: u32, s: f32, z: f32) -> vec4f { return (vec4f(unpack4xI8(w[j4])) - z) * s; }",
             _ => "fn unq4(w: vec4u, j4: u32, s: f32, z: f32) -> vec4f { let j = 4u * j4; return (vec4f(unq(w, j), unq(w, j + 1u), unq(w, j + 2u), unq(w, j + 3u)) - z) * s; }",
         };
+        if self.erows > 0 {
+            let k = self.kernel(include_str!("wgsl/matmul.wgsl"), &format!("{head}const US = {}u;", if up.is_some() { 2048 } else { 1 }));
+            let bg = self.bind(k, &bufs);
+            return self.enc.push([bg, rows.div_ceil(64), self.erows.div_ceil(32), 1]);
+        }
         for (i, &(c, t)) in PRE.iter().enumerate() {
             let k = match t {
                 0 => self.kernel(include_str!("wgsl/matmul.wgsl"), &format!("{head}const US = {}u;", if up.is_some() { 2048 } else { 1 })),
@@ -398,6 +414,31 @@ fn rope_table(cfg: &J, rd: u32, ctx: u32) -> Vec<f32> {
     cs
 }
 
+// Whisper's mel filters [mels, bins], as transformers' feature extractor makes them (mel_filter_bank, Slaney scale and
+// norm): triangles through mels + 2 points spaced evenly on the mel scale from 0 to 8 kHz, each scaled to unit area
+fn mel_filters(mels: u32, bins: u32) -> Vec<f32> {
+    let step = 27.0 / 6.4f64.ln();
+    let mel = |f: f64| if f >= 1000.0 { 15.0 + (f / 1000.0).ln() * step } else { 3.0 * f / 200.0 };
+    let hz = |m: f64| if m >= 15.0 { 1000.0 * ((m - 15.0) / step).exp() } else { 200.0 * m / 3.0 };
+    let top = mel(8000.0);
+    let pts: Vec<f64> = (0..mels + 2).map(|i| hz(if i == mels + 1 { top } else { i as f64 * top / (mels + 1) as f64 })).collect();
+    let mut fb = Vec::with_capacity((mels * bins) as usize);
+    for m in 0..mels as usize {
+        let (a, b, c) = (pts[m], pts[m + 1], pts[m + 2]);
+        for k in 0..bins {
+            let f = k as f64 * 8000.0 / (bins - 1) as f64;
+            fb.push(((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0) * 2.0 / (c - a));
+        }
+    }
+    fb.into_iter().map(|v| v as f32).collect()
+}
+
+// Whisper's GELU, 0.5 a (1 + erf(a / sqrt 2)): erf as Abramowitz and Stegun 7.1.26 (error under 1.5e-7)
+const GELU_ERF: &str = "let x = abs(a) * 0.7071067811865476; let t = 1.0 / (1.0 + 0.3275911 * x); \
+    let e = 1.0 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * exp(-x * x); \
+    return 0.5 * a * (1.0 + select(-e, e, a >= 0.0));";
+const NOQK: &str = "const QKNORM = false; const EPS = 0.0;\nfn nq(i: u32) -> f32 { return 1.0; }\nfn nk(i: u32) -> f32 { return 1.0; }";
+
 /// ctx: context length in tokens; 0: as long as a KV cache within `budget` bytes allows (at least 2048), up to what
 /// the model takes. keep: outputs only ids below it, and the special tokens past it (0: all). Returns the ctx it got.
 #[unsafe(no_mangle)]
@@ -406,7 +447,11 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
 
     let cfg = read_json("config.json").expect("config.json missing");
     let mt = cfg.get("model_type").str();
-    assert!(matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "phi"), "model_type {mt} not supported yet");
+    assert!(matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "phi" | "whisper"), "model_type {mt} not supported yet");
+    // Whisper (speech to text): its decoder is the LLM here, LayerNorms with biases, learned positions and no RoPE, and
+    // after its self-attention a cross-attention over the encoder's output, which listen() makes from audio (below)
+    let wh = mt == "whisper";
+    assert!(!wh || bits == 0, "Whisper: quantization not supported yet");
     // pre-quantized repos (Some(AWQ or not: GPTQ)): their 4-bit matrices load as Q4Z, the rest as usual
     let qc = cfg.get("quantization_config");
     let pq = (!qc.is_null()).then(|| {
@@ -429,8 +474,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     });
     // Phi-1/1.5/2: LayerNorm with a bias, and attention and MLP side by side on the same normed x (fc1 -> act -> fc2,
     // with biases). The rest: RMSNorm, attention then a SwiGLU MLP (gate, up, down).
-    let ln = mt == "phi";
-    let act = match cfg.get("hidden_act") {
+    let ln = mt == "phi" || wh;
+    let act = match cfg.get(if wh { "activation_function" } else { "hidden_act" }) {
         J::Null => "silu",
         a => a.str(),
     };
@@ -438,18 +483,22 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
         "silu" => "return a / (1.0 + exp(-a));",
         // 0.5 a (1 + tanh(u)) = a sigmoid(2u): no tanh to overflow
         "gelu_new" | "gelu_pytorch_tanh" => "return a / (1.0 + exp(-1.5957691216057308 * (a + 0.044715 * a * a * a)));",
+        "gelu" => GELU_ERF,
         a => panic!("hidden_act {a} not supported"),
     };
     let n = |k: &str| cfg.get(k).num() as u32;
-    let (d, layers, nh, f) = (n("hidden_size"), n("num_hidden_layers"), n("num_attention_heads"), n("intermediate_size"));
+    let (d, layers, nh, f) = match wh {
+        true => (n("d_model"), n("decoder_layers"), n("decoder_attention_heads"), n("decoder_ffn_dim")),
+        false => (n("hidden_size"), n("num_hidden_layers"), n("num_attention_heads"), n("intermediate_size")),
+    };
     let nkv = if cfg.get("num_key_value_heads").is_null() { nh } else { n("num_key_value_heads") };
     let hd = if cfg.get("head_dim").is_null() { d / nh } else { n("head_dim") };
     let pf = [cfg.get("partial_rotary_factor"), rope_scaling(&cfg).0.get("partial_rotary_factor")].into_iter().find(|j| !j.is_null()).unwrap_or(&J::Null);
-    let rd = if pf.is_null() { hd } else { (hd as f64 * pf.num()).round() as u32 }; // rotary dims: the first rd of a head
+    let rd = if wh { 0 } else if pf.is_null() { hd } else { (hd as f64 * pf.num()).round() as u32 }; // rotary dims: the first rd of a head
     let (half, kvd) = (rd / 2, nkv * hd);
-    let eps = cfg.get(if ln { "layer_norm_eps" } else { "rms_norm_eps" }).num() as f32;
+    let eps = if wh { 1e-5 } else { cfg.get(if ln { "layer_norm_eps" } else { "rms_norm_eps" }).num() as f32 };
     let ctx = if ctx > 0 { ctx } else { ((budget / (layers * 2 * kvd * 2) as f64) as u32).max(2048) }; // f16 K and V rows
-    let mut ctx = match cfg.get("max_position_embeddings") {
+    let mut ctx = match cfg.get(if wh { "max_target_positions" } else { "max_position_embeddings" }) {
         J::Num(m) => ctx.min(*m as u32),
         _ => ctx,
     };
@@ -527,8 +576,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     // bits (4 or 8; 0: as the files have them): matrices are stored quantized, converted on the GPU as they stream in
     // (quant.wgsl; one kernel per width, for the dtype of the embeddings)
     assert!(matches!(bits, 0 | 4 | 8), "quantization to {bits} bits not supported");
-    let embed_name = "model.embed_tokens.weight";
-    let mdtype = tensors.get(embed_name).expect("missing tensor model.embed_tokens.weight").dtype.clone();
+    let embed_name = if wh { "model.decoder.embed_tokens.weight" } else { "model.embed_tokens.weight" };
+    let mdtype = tensors.get(embed_name).unwrap_or_else(|| panic!("missing tensor {embed_name}")).dtype.clone();
     let qkern = |b: u32| {
         let src = format!("const GS = {}u; const Q4 = {};\n{}\n{}", if b == 4 { 32 } else { 16 }, b == 4, dtype_wgsl(&mdtype), include_str!("wgsl/quant.wgsl"));
         unsafe { gpu_kernel(src.as_ptr(), src.len()) }
@@ -598,6 +647,18 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     let w = |name: &str| get(name).unwrap_or_else(|| panic!("missing tensor {name}"));
     let mat = |name: &str, bits: u32| cat(&[name.into()], bits).unwrap_or_else(|| panic!("missing tensor {name}"));
     let eb = bits.min(1) * 8; // embeddings (and so a tied lm_head): 8-bit when quantizing at all
+    // biases back to back, zeros for a projection without one (Whisper's k_proj): all the size of the first found
+    let biases = |names: &[String]| -> W {
+        let ts: Vec<Option<&Tensor>> = names.iter().map(|n| tensors.get(n)).collect();
+        let t0 = ts.iter().flatten().next().unwrap_or_else(|| panic!("no biases {names:?}"));
+        let g = unsafe { gpu_buf(t0.len * ts.len() as f64) };
+        for (i, t) in ts.iter().enumerate() {
+            if let Some(t) = t {
+                unsafe { gpu_upload(g, t.file, t.off, t.len, i as f64 * t0.len) };
+            }
+        }
+        W { buf: g, ty: dtype_wgsl(&t0.dtype), quad: dtype_quad(&t0.dtype), groups: 0 }
+    };
 
     // tied (as transformers ties them): the embeddings, even if the file has a copy (Qwen3-0.6B, AWQ repos)
     let tied = matches!(cfg.get("tie_word_embeddings"), J::Bool(true));
@@ -616,7 +677,7 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     };
 
     let cs = rope_table(&cfg, rd, ctx);
-    let rope_tab = buf(cs.len() as u32 * 4);
+    let rope_tab = buf(cs.len() as u32 * 4); // (none: 16 bytes)
     unsafe { gpu_write(rope_tab, 0, cs.as_ptr() as *const u8, cs.len() * 4) };
 
     let mut r = Rt {
@@ -645,6 +706,11 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
         rng: 0x9E3779B97F4A7C15,
         inbuf: Vec::new(),
         out: Vec::new(),
+        enc: Vec::new(),
+        erows: 0,
+        pcm: 0,
+        samples: 0,
+        mx: 0,
     };
 
     let qkv_rows = nh * hd + 2 * kvd;
@@ -660,11 +726,15 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     // the KV cache's vec4s: KV as stored, kv4 / kvw to and from vec4f
     // f16 (half the memory and bandwidth of f32), packed in u32s: WGSL core, so no shader-f16 needed
     let kv_wgsl = "alias KV = vec2u;\nfn kv4(w: KV) -> vec4f { return vec4f(unpack2x16float(w.x), unpack2x16float(w.y)); }\nfn kvw(v: vec4f) -> KV { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }";
-    let attn_head = format!(
-        "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkv_rows}u; const GRP = {}u; const SCALE = {:?};\n{kv_wgsl}",
-        nh / nkv,
-        1.0 / (hd as f32).sqrt()
-    );
+    // the attention kernels' constants: NH q heads, in rows of QKVR (q | k | v); XN > 0: not causal, over XN positions
+    let ah = |nh: u32, qkvr: u32, xn: u32| {
+        format!(
+            "const CTX = {ctx}u; const HD = {hd}u; const HALF = {half}u; const NH = {nh}u; const KVD = {kvd}u; const QKVR = {qkvr}u; const GRP = {}u; const SCALE = {:?}; const XN = {xn}u;\n{kv_wgsl}",
+            nh / nkv,
+            1.0 / (hd as f32).sqrt()
+        )
+    };
+    let attn_head = ah(nh, qkv_rows, 0);
     // prefill attention (attnpre.wgsl): flash-attention tiles of BQ tokens; tmax / tsum combine a token's 8 threads.
     // Last chunk of a 1500-token prompt, M1 Pro: 25 -> 15.5 ms (Qwen2.5-0.5B q4), 42 -> 21 ms (Llama-3.2-1B q4);
     // 4096: 93 -> 50, 130 -> 77 ms. 32 tokens: slower (twice the workgroup memory)
@@ -689,7 +759,8 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     let tp = ((16384 - 8196 - 8 * 2048 / hd - 4 * (grp + 1) * (hd + 4)) / (4 * grp)).min(256);
     let dec = format!("const S = {splits}u; const PMIN = {pmin}u; const TP = {tp}u;");
     let part = buf(nh * splits * (hd / 4 + 1) * 16);
-    let k_merge = r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; {dec}"));
+    let merge = |r: &mut Rt, xn: u32| r.kernel(include_str!("wgsl/attnmerge.wgsl"), &format!("const HD = {hd}u; {dec} const XN = {xn}u;"));
+    let k_merge = merge(&mut r, 0);
     // RMSNorm, or LayerNorm with bias nb, of x's one row (decode) or each row of a chunk (pre)
     let norm = |r: &mut Rt, nw: W, nb: Option<W>, src: u32, dst: u32, pre: bool| {
         let lnh = match nb {
@@ -701,19 +772,147 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
         if pre { r.op_pre(k, &bufs, |c| (c, 1)) } else { r.op(k, &bufs, 1, 1) }
     };
 
-    let k_embed = r.kernel(
-        include_str!("wgsl/embed.wgsl"),
-        &format!(
-            "{dims}\nconst QOFF = {}u;\n{}\nfn sw(k: u32) -> f32 {{ return {}; }}\nfn zw(k: u32) -> f32 {{ return {}; }}",
-            embed.groups,
-            embed.quad.unq,
-            embed.quad.scale.replace("B[", "W["),
-            embed.quad.zero.replace("B[", "W[")
-        ),
-    );
-    r.op(k_embed, &[p, embed.buf, x, r.best_buf], d.div_ceil(64), 1);
-    r.op_pre(k_embed, &[p, embed.buf, xs, r.best_buf], |c| (d.div_ceil(64), c));
+    // embed.wgsl for table e, plus pos's rows (learned positions: Whisper's decoder), bound after the rest
+    let embedk = |r: &mut Rt, e: &W, pos: Option<W>| {
+        let pe = match pos {
+            Some(pw) => format!("{}\n@group(0) @binding(4) var<storage, read> P: array<WT>;\nfn pe(e: u32) -> f32 {{ let v = unpack(P[e / 2u]); return select(v.x, v.y, (e & 1u) == 1u); }}", pw.ty),
+            None => "fn pe(e: u32) -> f32 { return -0.0; }".into(),
+        };
+        let (s, z) = (e.quad.scale.replace("B[", "W["), e.quad.zero.replace("B[", "W["));
+        r.kernel(include_str!("wgsl/embed.wgsl"), &format!("{dims}\nconst QOFF = {}u;\n{}\nfn sw(k: u32) -> f32 {{ return {s}; }}\nfn zw(k: u32) -> f32 {{ return {z}; }}\n{pe}", e.groups, e.quad.unq))
+    };
+    let pos = wh.then(|| w("model.decoder.embed_positions.weight"));
+    let k_embed = embedk(&mut r, &embed, pos);
+    let pb: Vec<u32> = pos.iter().map(|w| w.buf).collect();
+    r.op(k_embed, &[&[p, embed.buf, x, r.best_buf][..], &pb].concat(), d.div_ceil(64), 1);
+    r.op_pre(k_embed, &[&[p, embed.buf, xs, r.best_buf][..], &pb].concat(), |c| (d.div_ceil(64), c));
+
+    // Whisper's encoder: listen()'s program, enc. 30 s of 16 kHz audio -> log-mel spectrogram (mel.wgsl) -> conv1,
+    // GELU -> conv2 (stride 2), GELU (each im2col.wgsl, then a matmul), plus positions -> its layers (as the decoder's
+    // prefill, but each position sees all the others) -> LayerNorm -> each decoder layer's cross-attention K and V
+    // (cross), f16 as the KV cache is. All of it in one go over all 1500 positions (matmul.wgsl's tiles).
+    let mut cross = vec![];
+    if wh {
+        let (el, ef, mels, ea) = (n("encoder_layers"), n("encoder_ffn_dim"), n("num_mel_bins"), n("max_source_positions"));
+        assert!(n("encoder_attention_heads") == nh && mels <= 128, "Whisper: encoder heads unlike the decoder's, or over 128 mels");
+        let (fr, nfft, hop, bins) = (2 * ea, 400, 160, 201); // frames, conv2 halves them; the STFT's
+        r.samples = (fr * hop) as usize;
+        r.pcm = buf(fr * hop * 4);
+        r.mx = buf(4);
+        let tw: Vec<f32> = (0..nfft).map(|m| (2.0 * std::f64::consts::PI * m as f64 / nfft as f64).sin_cos()).flat_map(|(s, c)| [c as f32, s as f32]).collect();
+        let fb = mel_filters(mels, bins);
+        let (twb, fbb, lm) = (buf(nfft * 8), buf(mels * bins * 4), buf(fr * mels * 4));
+        // the activations, a row per position. ge: also conv1's and conv2's im2col rows; qe: conv1's output, and the
+        // cross K | V rows
+        let (xe, xen, ae) = (buf(ea * d * 4), buf(ea * d * 4), buf(ea * d * 4));
+        let (qe, ge) = (buf(ea * qkv_rows * 4), buf((fr * mels * 3).max(ea * 3 * d).max(ea * ef) * 4));
+        let (ekc, evc) = (buf(ea * kvd * 2), buf(ea * kvd * 2));
+        // params: [0, positions, 0, 1, 2 ..] (the tokens: the positions' rows, for embed.wgsl), and conv1's [0, frames]
+        let pe: Vec<u32> = [0, ea].into_iter().chain(0..ea).collect();
+        let (pe_b, pf_b) = (buf(pe.len() as u32 * 4), buf(8));
+        unsafe {
+            gpu_write(twb, 0, tw.as_ptr() as *const u8, tw.len() * 4);
+            gpu_write(fbb, 0, fb.as_ptr() as *const u8, fb.len() * 4);
+            gpu_write(pe_b, 0, pe.as_ptr() as *const u8, pe.len() * 4);
+            gpu_write(pf_b, 0, [0, fr].as_ptr() as *const u8, 8);
+        }
+        let k_mel = r.kernel(include_str!("wgsl/mel.wgsl"), &format!("const NF = {nfft}u; const HOP = {hop}u; const SAMPLES = {}u; const MELS = {mels}u; const BINS = {bins}u;", fr * hop));
+        let bg = r.bind(k_mel, &[r.pcm, twb, fbb, lm, r.mx]);
+        r.enc.push([bg, fr, 1, 1]);
+        let im2col = |r: &mut Rt, c: u32, s: u32, ti: u32, to: u32, x: u32, y: u32| {
+            let k = r.kernel(include_str!("wgsl/im2col.wgsl"), &format!("const C = {c}u; const K = 3u; const S = {s}u; const TI = {ti}u; const TO = {to}u; const LOGMEL = {};", x == lm));
+            let bg = r.bind(k, &[x, y, r.mx]);
+            r.enc.push([bg, (to * c * 3).div_ceil(256), 1, 1]);
+        };
+        let ew = |s: &str| w(&format!("model.encoder.{s}.weight"));
+        let ebi = |s: &str| get(&format!("model.encoder.{s}.bias"));
+        im2col(&mut r, mels, 1, fr, fr, lm, ge);
+        (r.params, r.erows) = (pf_b, fr);
+        r.matmul(ew("conv1"), None, true, ebi("conv1"), None, ge, qe, d, mels * 3, false);
+        (r.params, r.erows) = (pe_b, ea);
+        im2col(&mut r, d, 2, fr, ea, qe, ge);
+        let k_pos = embedk(&mut r, &embed, None); // (the positions' dtype is the embeddings')
+        r.op_pre(k_pos, &[pe_b, ew("embed_positions").buf, xe, r.best_buf], |c| (d.div_ceil(64), c));
+        r.matmul(ew("conv2"), None, true, ebi("conv2"), None, ge, xe, d, 3 * d, true);
+        let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{NOQK}"));
+        let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{} const BQ = {bq}u;\n{tred}", ah(nh, qkv_rows, ea)));
+        for l in 0..el {
+            let ew = |s: &str| ew(&format!("layers.{l}.{s}"));
+            let ebi = |s: &str| ebi(&format!("layers.{l}.{s}"));
+            let proj = |part: &str| ["q", "k", "v"].map(|h| format!("model.encoder.layers.{l}.self_attn.{h}_proj.{part}"));
+            norm(&mut r, ew("self_attn_layer_norm"), ebi("self_attn_layer_norm"), xe, xen, true);
+            r.matmul(cat(&proj("weight"), 0).unwrap(), None, false, Some(biases(&proj("bias"))), None, xen, qe, qkv_rows, d, false);
+            r.op_pre(k_prep, &[pe_b, rope_tab, qe, ekc, evc], |c| (nh + nkv, c));
+            r.op_pre(k_attn, &[pe_b, qe, ekc, evc, ae], |c| (nh, c.div_ceil(bq)));
+            r.matmul(ew("self_attn.out_proj"), None, false, ebi("self_attn.out_proj"), None, ae, xe, d, nh * hd, true);
+            norm(&mut r, ew("final_layer_norm"), ebi("final_layer_norm"), xe, xen, true);
+            r.matmul(ew("fc1"), None, true, ebi("fc1"), None, xen, ge, ef, d, false);
+            r.matmul(ew("fc2"), None, false, ebi("fc2"), None, ge, xe, d, ef, true);
+        }
+        norm(&mut r, ew("layer_norm"), ebi("layer_norm"), xe, xen, true);
+        // cross K and V: k_proj and v_proj as one matmul into rows k | v, which qkprep (no q heads) puts in place
+        let k_kv = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{}\n{NOQK}", ah(0, 2 * kvd, 0)));
+        for l in 0..layers {
+            let kv = |part: &str| ["k", "v"].map(|h| format!("model.decoder.layers.{l}.encoder_attn.{h}_proj.{part}"));
+            let (xk, xv) = (buf(ea * kvd * 2), buf(ea * kvd * 2));
+            r.matmul(cat(&kv("weight"), 0).unwrap(), None, false, Some(biases(&kv("bias"))), None, xen, qe, 2 * kvd, d, false);
+            r.op_pre(k_kv, &[pe_b, rope_tab, qe, xk, xv], |c| (nkv, c));
+            cross.push((xk, xv, ea));
+        }
+        (r.params, r.erows) = (p, 0);
+    }
     for l in 0..layers {
+        if wh {
+            // Whisper's decoder layer: LayerNorm -> self-attention; LayerNorm -> cross-attention, its q against the
+            // encoder's K and V (cross[l]); LayerNorm -> fc1, GELU -> fc2; each added to x
+            let name = |s: &str| format!("model.decoder.layers.{l}.{s}");
+            let lw = |s: &str| w(&name(&format!("{s}.weight")));
+            let lb = |s: &str| get(&name(&format!("{s}.bias")));
+            let ln = |s: &str| (lw(s), lb(s));
+            let (kc, vc) = (buf(ctx * kvd * 2), buf(ctx * kvd * 2));
+            r.kv.extend([kc, vc]);
+            let (xk, xv, ea) = cross[l as usize];
+            let proj = |part: &str| ["q", "k", "v"].map(|h| name(&format!("self_attn.{h}_proj.{part}")));
+            let (qkv_w, qkv_b) = (cat(&proj("weight"), 0).unwrap(), Some(biases(&proj("bias"))));
+            let [n1, n2, n3] = ["self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm"].map(ln);
+            let [o, xq, xo, fc1, fc2] = ["self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj", "fc1", "fc2"].map(ln);
+            let k_self = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{attn_head} {dec}\n{NOQK}"));
+            let k_cross = r.kernel(include_str!("wgsl/attn.wgsl"), &format!("{} {dec}\n{NOQK}", ah(nh, qkv_rows, ea)));
+            // decode
+            norm(&mut r, n1.0, n1.1, x, xn, false);
+            r.matvec(qkv_w, None, false, qkv_b, None, xn, qkv, qkv_rows, d, false, None);
+            let bg = r.bind(k_self, &[p, rope_tab, qkv, kc, vc, part]);
+            r.prog.push([bg, nkv, 1, splits]);
+            r.op(k_merge, &[p, part, att], nh, 1);
+            r.matvec(o.0, None, false, o.1, None, att, x, d, nh * hd, true, None);
+            norm(&mut r, n2.0, n2.1, x, xn, false);
+            r.matvec(xq.0, None, false, xq.1, None, xn, qkv, nh * hd, d, false, None);
+            let bg = r.bind(k_cross, &[p, rope_tab, qkv, xk, xv, part]);
+            r.prog.push([bg, nkv, 1, splits]);
+            let k_xmerge = merge(&mut r, ea);
+            r.op(k_xmerge, &[p, part, att], nh, 1);
+            r.matvec(xo.0, None, false, xo.1, None, att, x, d, nh * hd, true, None);
+            norm(&mut r, n3.0, n3.1, x, xn, false);
+            r.matvec(fc1.0, None, true, fc1.1, None, xn, g, f, d, false, None);
+            r.matvec(fc2.0, None, false, fc2.1, None, g, x, d, f, true, None);
+            // prefill
+            let k_prep = r.kernel(include_str!("wgsl/qkprep.wgsl"), &format!("{attn_head}\n{NOQK}"));
+            let k_attn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{attn_head} const BQ = {bq}u;\n{tred}"));
+            let k_xattn = r.kernel(include_str!("wgsl/attnpre.wgsl"), &format!("{} const BQ = {bq}u;\n{tred}", ah(nh, nh * hd, ea)));
+            norm(&mut r, n1.0, n1.1, xs, xns, true);
+            r.matmul(qkv_w, None, false, qkv_b, None, xns, qkvs, qkv_rows, d, false);
+            r.op_pre(k_prep, &[p, rope_tab, qkvs, kc, vc], |c| (nh + nkv, c));
+            r.op_pre(k_attn, &[p, qkvs, kc, vc, atts], |c| (nh, c.div_ceil(bq)));
+            r.matmul(o.0, None, false, o.1, None, atts, xs, d, nh * hd, true);
+            norm(&mut r, n2.0, n2.1, xs, xns, true);
+            r.matmul(xq.0, None, false, xq.1, None, xns, qkvs, nh * hd, d, false);
+            r.op_pre(k_xattn, &[p, qkvs, xk, xv, atts], |c| (nh, c.div_ceil(bq)));
+            r.matmul(xo.0, None, false, xo.1, None, atts, xs, d, nh * hd, true);
+            norm(&mut r, n3.0, n3.1, xs, xns, true);
+            r.matmul(fc1.0, None, true, fc1.1, None, xns, gs, f, d, false);
+            r.matmul(fc2.0, None, false, fc2.1, None, gs, xs, d, f, true);
+            continue;
+        }
         let name = |s: &str| format!("model.layers.{l}.{s}");
         let lw = |s: &str| w(&name(&format!("{s}.weight")));
         let lm = |s: &str| mat(&name(&format!("{s}.weight")), bits);
@@ -796,10 +995,29 @@ pub extern "C" fn init(ctx: u32, bits: u32, sg: u32, budget: f64, keep: u32) -> 
     let k_last = r.kernel(include_str!("wgsl/last.wgsl"), &format!("const D = {d}u;"));
     r.op_pre(k_last, &[p, xs, x], |_| (d.div_ceil(64), 1));
     let tail = r.prog.len();
-    let fin = if ln { "model.final_layernorm" } else { "model.norm" };
+    let fin = if wh { "model.decoder.layer_norm" } else if ln { "model.final_layernorm" } else { "model.norm" };
     norm(&mut r, w(&format!("{fin}.weight")), get(&format!("{fin}.bias")), x, xn, false);
     let head = if head_name == embed_name { embed } else { mat(head_name, eb) };
-    let head_b = get("lm_head.bias"); // Phi
+    // lm_head's bias (Phi); Whisper: -inf for the tokens its generation config suppresses (no captions, music...)
+    let head_b = match wh {
+        false => get("lm_head.bias"),
+        true => {
+            let gc = read_json("generation_config.json");
+            let sup = gc.as_ref().map(|g| g.get("suppress_tokens")).filter(|j| !j.is_null()).unwrap_or(cfg.get("suppress_tokens"));
+            let (es, ninf) = match mdtype.as_str() {
+                "F32" => (4, f32::NEG_INFINITY.to_le_bytes().to_vec()),
+                "F16" => (2, 0xfc00u16.to_le_bytes().to_vec()),
+                _ => (2, 0xff80u16.to_le_bytes().to_vec()),
+            };
+            let mut v = vec![0u8; rows.next_multiple_of(2) as usize * es];
+            for id in sup.arr().iter().map(|j| j.num() as usize).filter(|&i| i < rows as usize) {
+                v[id * es..(id + 1) * es].copy_from_slice(&ninf);
+            }
+            let b = buf(v.len() as u32);
+            unsafe { gpu_write(b, 0, v.as_ptr(), v.len()) };
+            Some(W { buf: b, ty: dtype_wgsl(&mdtype), quad: dtype_quad(&mdtype), groups: 0 })
+        }
+    };
     let parts = rows.div_ceil(32); // lm_head's workgroups (matvec: 32 rows each), each leaving its largest row
     let am = buf(parts * 8);
     // the final norm stays a dispatch: fused, each of lm_head's ~5k workgroups norms x again (Qwen2.5-0.5B q4: lm_head
@@ -831,6 +1049,26 @@ pub extern "C" fn inbuf(n: u32) -> *mut u8 {
     let r = rt();
     r.inbuf.resize(n as usize, 0);
     r.inbuf.as_mut_ptr()
+}
+
+/// Whisper: hear inbuf's audio (16 kHz mono f32 samples, up to 30 s): the encoder runs, and its K and V are what the
+/// decoder's cross-attention reads from now on. The context is cleared (its KV came from other audio). -1: no encoder
+/// (an LLM), or too long.
+#[unsafe(no_mangle)]
+pub extern "C" fn listen() -> i32 {
+    let r = rt();
+    if r.pcm == 0 || r.inbuf.len() > r.samples * 4 {
+        return -1;
+    }
+    let mut a = std::mem::take(&mut r.inbuf);
+    a.resize(r.samples * 4, 0);
+    unsafe {
+        gpu_write(r.pcm, 0, a.as_ptr(), a.len());
+        gpu_write(r.mx, 0, [0u8; 4].as_ptr(), 4);
+        gpu_run(r.enc.as_ptr() as *const u32, r.enc.len());
+    }
+    reset();
+    0
 }
 
 fn input() -> Vec<u32> {

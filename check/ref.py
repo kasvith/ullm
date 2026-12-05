@@ -5,7 +5,9 @@
 # logits' difference (checks.ts lets a near tie go either way).
 # A 4-bit AWQ (GEMM) or GPTQ (v1) repo runs dequantized, in memory: each matrix (q - z) * s in fp32, which is exact,
 # as the runtime computes it (no AWQ/GPTQ kernels, which round in fp16, nor their packages needed).
-import glob, json, os, sys
+# Whisper (speech to text): the tokenizer cases, and the greedy fp32 transcript of a clip macOS `say` makes (SPEECH; its
+# PCM's sha256 is kept, so checks.ts knows it heard the same), each step's margin, and the suppressed tokens -inf.
+import glob, hashlib, json, os, subprocess, sys, tempfile, wave
 
 import torch
 from safetensors.torch import load_file
@@ -55,8 +57,48 @@ small museum with Brandt's logbooks, a brass foghorn, photographs of the familie
 carried the stones. Visitors can climb the one hundred and sixty-two steps to the gallery on clear days between May and September,
 when a ferry runs from the harbor twice each morning and returns in the late afternoon."""
 
+SPEECH = {"voice": "Samantha", "text": "The lighthouse on the northern point was built in eighteen seventy-one, after three ships were lost on the reef in a single winter. Its first keeper kept a log of every vessel he saw."}
+
+
+def speech(voice, text):  # 16 kHz mono 16-bit PCM, as check/checks.ts makes it too
+    with tempfile.TemporaryDirectory() as t:
+        subprocess.run(["say", "-v", voice, "-o", f"{t}/s.aiff", text], check=True)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", f"{t}/s.aiff", f"{t}/s.wav"], check=True)
+        with wave.open(f"{t}/s.wav") as w:
+            return w.readframes(w.getnframes())
+
+
+def whisper(d, tok):
+    import numpy as np
+    from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration
+
+    pcm = speech(**SPEECH)
+    feats = WhisperFeatureExtractor.from_pretrained(d)(np.frombuffer(pcm, np.int16).astype(np.float32) / 32768, sampling_rate=16000, return_tensors="pt").input_features
+    m = WhisperForConditionalGeneration.from_pretrained(d, dtype=torch.float32).eval()
+    prompt = "<|startoftranscript|><|en|><|transcribe|><|notimestamps|>"
+    ids = tok(prompt, add_special_tokens=False).input_ids
+    out, margin = [], []
+    with torch.no_grad():
+        enc = m.model.encoder(feats)
+        for _ in range(96):
+            lg = m(encoder_outputs=enc, decoder_input_ids=torch.tensor([ids + out])).logits[0, -1]
+            lg[list(m.generation_config.suppress_tokens or [])] = -float("inf")
+            v = lg.topk(2)
+            margin.append(round(float(v.values[0] - v.values[1]), 4))
+            if int(v.indices[0]) == m.generation_config.eos_token_id:
+                break
+            out.append(int(v.indices[0]))
+    speech_ = {**SPEECH, "sha256": hashlib.sha256(pcm).hexdigest()}
+    return {"speech": speech_, "prompt": prompt, "prompt_ids": ids, "gen_ids": out, "text": tok.decode(out, skip_special_tokens=True), "margin": margin}
+
+
 d = sys.argv[1].rstrip("/")
 tok = AutoTokenizer.from_pretrained(d)
+if json.load(open(f"{d}/config.json"))["model_type"] == "whisper":
+    res = {"toks": [[s, tok(s, add_special_tokens=False).input_ids] for s in CASES], **whisper(d, tok)}
+    out = os.path.join(os.path.dirname(__file__), "refs", f"{'__'.join(d.split('/')[-2:])}.json")
+    json.dump(res, open(out, "w"), ensure_ascii=False, indent=1)
+    sys.exit(print(out, repr(res["text"])))
 msgs = [{"role": "user", "content": "Explain in three sentences why the sky is blue."}]
 # base models (no chat template): the messages as plain text to continue, as the app does
 chat = lambda ms: tok.apply_chat_template(ms, add_generation_prompt=True, tokenize=False) if tok.chat_template else "".join(m["content"] for m in ms)

@@ -8,7 +8,8 @@
 // tile's p-weighted V rows into its own 8-dim slices of the token's output: all 32 of them, p being 0 past the last
 // position and the V row too, so the loop has a constant bound and unrolls (attnpre 48 -> 34 ms of a 4096-token
 // prompt's last chunk, Qwen2.5-0.5B q4, M1 Pro).
-// consts: HD, NH, KVD, QKVR, GRP, SCALE, BQ. prelude: KV (4 f16 in a vec2u: the cache's); tmax, tsum (max and sum
+// XN > 0 (Whisper's encoder and cross-attention): every token sees all XN positions, not causal.
+// consts: HD, NH, KVD, QKVR, GRP, SCALE, XN, BQ. prelude: KV (4 f16 in a vec2u: the cache's); tmax, tsum (max and sum
 // over a token's 8 threads)
 @group(0) @binding(0) var<storage, read> p: array<u32>;         // [pos0, n, tokens]
 @group(0) @binding(1) var<storage, read> qkv: array<f32>;       // [CHUNK, QKVR]: q NH*HD | k KVD | v KVD
@@ -39,7 +40,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let pn = workgroupUniformLoad(&wp);
   let b0 = wg.y * BQ;
   if (b0 >= pn.y) { return; }
-  let n = pn.x + min(b0 + BQ, pn.y); // the positions the last token sees
+  let n = select(pn.x + min(b0 + BQ, pn.y), XN, XN > 0u); // the positions the last token sees
   let ko = wg.x / GRP * L;
   for (var i = t; i < BQ * L; i += NT) {
     let qi = (b0 + i / L) * QKVR + wg.x * HD + 4u * (i % L); // (tokens past n: unused)
@@ -77,7 +78,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       s += vec4f(dot(q0, lo(k0)) + dot(q1, hi(k0)), dot(q0, lo(k1)) + dot(q1, hi(k1)), dot(q0, lo(k2)) + dot(q1, hi(k2)), dot(q0, lo(k3)) + dot(q1, hi(k3)));
     }
     let jt = j0 + tk + vec4u(0u, 8u, 16u, 24u);
-    s = select(vec4f(MASK), s * SCALE, jt <= vec4u(pos));
+    s = select(vec4f(MASK), s * SCALE, select(jt <= vec4u(pos), (jt < vec4u(n)), XN > 0u));
     let mt = tmax(max(m, max(max(s.x, s.y), max(s.z, s.w))), t);
     let c = exp(m - mt);
     m = mt;

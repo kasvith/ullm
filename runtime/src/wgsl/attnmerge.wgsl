@@ -3,7 +3,7 @@
 // the rest hold stale values. One workgroup per head: each of L x G threads (a vec4 of the dims, a group of splits)
 // merges its group's splits, then the groups merge (deep in a context there are up to S splits: one thread walking
 // them all would be a long chain of loads).
-// consts: HD, S, PMIN
+// consts: HD, S, PMIN, XN (as attn's: XN > 0, all XN positions)
 @group(0) @binding(0) var<storage, read> p: array<u32>;         // [pos, 1, token]
 @group(0) @binding(1) var<storage, read> part: array<vec4f>;    // [NH, S, L + 1]: weighted V sum, then (max, sum, 0, 0)
 @group(0) @binding(2) var<storage, read_write> o: array<vec4f>; // [NH * HD]
@@ -14,7 +14,7 @@ var<workgroup> red: array<vec2f, G>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let n = p[0] + 1u;
+  let n = select(p[0] + 1u, XN, XN > 0u);
   let per = max((n + S - 1u) / S, PMIN);
   let ns = (n + per - 1u) / per;
   let e = t % L;

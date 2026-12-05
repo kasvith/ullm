@@ -57,15 +57,17 @@ const reason = (c: Config, gated?: unknown, packed?: string) =>
     ? "needs a Hugging Face login"
     : !c.model_type
       ? "no config.json"
-      : !TYPES.includes(c.model_type)
-        ? `${c.model_type} not supported yet`
-        : !c.architectures?.some((a) => a.endsWith("ForCausalLM"))
-          ? "not a text generator"
-          : c.quantization_config && !pre(c)
-            ? `quantized (${c.quantization_config.quant_method}${c.quantization_config.bits ? ` ${c.quantization_config.bits}-bit` : ""})`
-            : packed && !pre(c)
-              ? `quantized (${packed})`
-              : "";
+      : c.model_type === "whisper"
+        ? "speech to text: the message box's mic"
+        : !TYPES.includes(c.model_type)
+          ? `${c.model_type} not supported yet`
+          : !c.architectures?.some((a) => a.endsWith("ForCausalLM"))
+            ? "not a text generator"
+            : c.quantization_config && !pre(c)
+              ? `quantized (${c.quantization_config.quant_method}${c.quantization_config.bits ? ` ${c.quantization_config.bits}-bit` : ""})`
+              : packed && !pre(c)
+                ? `quantized (${packed})`
+                : "";
 
 // Models that load without a download: in the dev server's HF mirror, or (a build) in this browser (its files, or
 // weights kept at some quants)

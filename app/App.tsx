@@ -37,6 +37,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "cn";
 import { Lattice } from "./Lattice.tsx";
+import { Mic } from "./Mic.tsx";
 import { NoGpu } from "./NoGpu.tsx";
 import { go, ModelPicker } from "./ModelPicker.tsx";
 
@@ -572,6 +573,20 @@ export function App() {
                   }}
                 />
                 <div className="flex items-center gap-2 p-2 text-muted-foreground narrow:contents">
+                  <Mic
+                    disabled={busy || !llm}
+                    className="narrow:order-1"
+                    onError={(text) => setStatus({ text, bad: true })}
+                    onText={(said) => {
+                      setDraft((d) => (d.trim() ? `${d.trimEnd()} ${said}` : said));
+                      requestAnimationFrame(() => {
+                        const t = input.current!;
+                        t.style.height = "auto";
+                        t.style.height = `${t.scrollHeight}px`;
+                        t.focus();
+                      });
+                    }}
+                  />
                   <Button
                     // while a reply is written, Send is Stop (same size, so nothing moves)
                     type={writing ? "button" : "submit"}
